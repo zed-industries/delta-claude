@@ -156,6 +156,12 @@ In Desktop, `/delta-join` opens a new Code session in the thread's first worktre
 Desktop doesn't let the plugin add the thread's other worktrees, so the transcript
 gives the `/add-dir` command to run for each, on joining and when one is attached later.
 
+While a session is syncing, accepting `/add-dir` in Claude automatically adds
+the Git checkout and its local changes to the Delta thread. Anyone who can
+access the thread can see the added worktree. If Delta can't sync the checkout,
+it says so and Claude can still use the directory. Startup `--add-dir` is not
+recorded by Delta.
+
 ## Privacy
 
 Delta stores what a recorded session contains: your conversation, including tool

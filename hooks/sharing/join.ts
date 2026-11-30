@@ -8,8 +8,8 @@ import { finishProgress, setProgress } from '../band/band'
 import { drain, endDeliveryFailures, flushUnsaved, isInDirectory, recoverExecution, verifyCheckout } from '../recording/delivery'
 import { deliveryRetryDelay } from '../recording/delivery-policy'
 import {
-  type CommandForm, rememberContract, requireContract, resolveCli, stopSessionMounts, stopThreadMounts, threadMount,
-  threadStatus,
+  type CommandForm, hasWorktreeMount, rememberContract, requireContract, resolveCli, stopSessionMounts, stopThreadMounts,
+  threadMount, threadStatus,
 } from '../cli/delta-cli'
 import { type Handoff, HANDOFF_EXPIRY_MS, HANDOFF_PROMPT, newSessionLink, parseHandoff } from './handoff'
 import { authenticationHost, OPEN_TIMEOUT_MS } from '../setup/interaction'
@@ -19,6 +19,7 @@ import {
 } from './lifecycle'
 import { isWithin, samePath } from '../core/paths'
 import { claudeConfigDir } from '../core/transcript'
+import { worktreeHistory } from '../cli/command-outcomes'
 import {
   activation, type Binding, isPaused, key, load, recoveryCommand, report, requests, resumeCheckout, save,
   serial, sessions, type SessionState, stateFor, storedBinding,
@@ -699,6 +700,8 @@ export function refreshMounts(host: Host, session: string, listed: { reference: 
 /** Mount `listed` again for a joined session, unless it matches its mounts and `remount` is unset. */
 async function applyWorktrees(host: Host, session: string, listed: { reference: string }[], remount = false) {
   const runtime = stateFor(session)
+  // An attachment from this session can reach its watcher before the attach receipt is saved.
+  await runtime.addingDirectories
   if (activation.session !== session || !runtime.mounted) return
   const binding = await serial(() => load(host, session))
   const previous = binding.mounts
@@ -709,7 +712,9 @@ async function applyWorktrees(host: Host, session: string, listed: { reference: 
   if (activation.session !== session || mounted.thread_id !== binding.thread) return
   await serial(async () => save(host, { ...await load(host, session), mounts: mounted.worktrees }))
   const desktop = await desktopRoot(host)
-  const { added, removed, update } = worktreeChanges(previous, binding.directory, mounted, desktop)
+  const extra = binding.additionalCheckouts?.filter((tree) => hasWorktreeMount(session, tree.directory)) ?? []
+  const { added, removed, update } = worktreeChanges(previous, binding.directory, mounted, desktop, (mount) =>
+    extra.some((tree) => worktreeHistory(tree.reference) === worktreeHistory(mount.reference)))
   if (!added.length && !removed.length) return
   const names = (trees: { name: string }[]) => trees.map((tree) => tree.name).join(', ')
   const changes = [added.length ? `added ${names(added)}` : '', removed.length ? `removed ${names(removed)}` : ''].filter(Boolean).join('; ')

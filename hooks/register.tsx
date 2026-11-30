@@ -12,6 +12,7 @@ import type { Host } from './core/host'
 import { withQuestionHints } from './setup/interaction'
 import { followEnterWorktree, followExitWorktree } from './sharing/checkout'
 import { releaseOnEnd } from './sharing/join'
+import { addDirectory } from './sharing/checkout'
 import { admitPrompt } from './recording/prompt'
 import { recheckPluginUpdates, startPluginUpdates, stopPluginUpdates } from './plugin-update/updates'
 import { showAnswer, shownItemId } from './watch/row-delivery'
@@ -265,6 +266,13 @@ export function register(on: On) {
     void $.session.id().then((session) => followTranscript(host, session)).catch(() => {})
     return result
   }).catch(async ($, e, next) => { await logHookFailure($, '/rename', next.error); return next(e) })
+
+  on('classic.DirectoryAdded', async ($, e, next) => {
+    const host = hostOf($)
+    const result = await next(e)
+    if (e.source === 'slash_command') await addDirectory(host, e.session_id, e.directory)
+    return result
+  }).catch(async ($, e, next) => { await logHookFailure($, 'DirectoryAdded', next.error); return next(e) })
 
   on('command.run', { command: 'delta' }, async ($, e) => {
     const host = hostOf($)

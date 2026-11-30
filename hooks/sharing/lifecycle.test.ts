@@ -93,6 +93,10 @@ test('worktree changes add new checkouts in place and move only when the first w
   expect(worktreeChanges([mount], 'C:/checkout/delta',
     { ...cliFixture('mount'), directory: 'C:/folder', worktrees: [mount] } as MountedThread))
     .toEqual({ added: [], removed: [] })
+  expect(worktreeChanges([delta], delta.directory,
+    { ...cliFixture('mount'), directory: '/folder', worktrees: [delta, zed, web] } as MountedThread,
+    undefined, (tree) => tree.reference === zed.reference))
+    .toEqual({ added: [zed, web], removed: [], update: directories(delta.directory, web.directory) })
 })
 
 function directories(workingDirectory: string, ...additionalDirectories: string[]) {

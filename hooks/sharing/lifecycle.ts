@@ -72,13 +72,15 @@ export function sessionDirectories(mounted: MountedThread, desktopRoot?: string)
  */
 export function worktreeChanges(
   previous: readonly ThreadMount[], directory: string | undefined, mounted: MountedThread, desktopRoot?: string,
+  alreadyOpen?: (tree: ThreadMount) => boolean,
 ): { added: ThreadMount[]; removed: ThreadMount[]; update?: SessionDirectories } {
   const added = mounted.worktrees.filter((tree) => !previous.some((mount) => mount.reference === tree.reference))
   const removed = previous.filter((mount) => !mounted.worktrees.some((tree) => tree.reference === mount.reference))
   const target = sessionDirectories(mounted, desktopRoot)
   const moves = directory !== undefined && !samePath(target.workingDirectory, directory)
-  const missing = moves ? target.additionalDirectories
-    : target.additionalDirectories.filter((path) => added.some((tree) => samePath(tree.directory, path)))
+  const candidates = moves ? mounted.worktrees : added
+  const missing = target.additionalDirectories.filter((path) =>
+    candidates.some((tree) => samePath(tree.directory, path) && !alreadyOpen?.(tree)))
   if (!moves && !missing.length) return { added, removed }
   return { added, removed, update: { workingDirectory: target.workingDirectory, additionalDirectories: missing } }
 }

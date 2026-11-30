@@ -14,7 +14,7 @@ import {
   threadStatus,
 } from '../cli/delta-cli'
 import { worktreeHistory } from '../cli/command-outcomes'
-import { attachWorktree, managedCheckoutRefusal, mountCheckout } from './checkout'
+import { attachWorktree, managedCheckoutRefusal, mountCheckout, restoreAdditionalCheckouts } from './checkout'
 import {
   finishSubthread, managedCheckoutOf, shareInManagedCheckout, stopUnfinishedSubthread, withoutUnsentRecords,
 } from './managed-checkout'
@@ -157,10 +157,10 @@ export async function pauseSession(host: Host, session: string): Promise<Session
   activation.epoch++
   forgetSubagents(session)
   await stopWatching(session)
-  // Only the checkout's own mount here: a subagent's fork is released below, after Claude's worktree
-  // takes its place back, and any other mount this session holds is not its sync.
-  if (binding.checkout) {
-    try { await stopWorktreeMount(session, binding.checkout) }
+  // Stop the user's checkouts, but not the mounts that Claude's subagents still use.
+  for (const directory of [stopped.checkout, ...(stopped.additionalCheckouts ?? []).map((tree) => tree.directory)]) {
+    if (!directory) continue
+    try { await stopWorktreeMount(session, directory) }
     catch (error) { await host.ui.log(`Delta mount process did not stop: ${String(error)}`, { to: 'debug' }) }
   }
   runtime.pauses.clear()
@@ -353,6 +353,7 @@ async function share(host: Host, request: ShareRequest, binding: Binding, audien
       throw error
     }
   }
+  await restoreAdditionalCheckouts(host, binding, check)
   await assertShareSession(host, request)
   let outcome: ShareOutcome = { band: audience.kind === 'unchanged' ? 'Reconnected' : 'Synced privately' }
   if (audience.kind === 'unchanged' && !sessionSyncs(binding))

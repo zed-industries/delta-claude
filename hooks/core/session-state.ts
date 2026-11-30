@@ -45,6 +45,8 @@ export type Binding = {
    * worktree until ExitWorktree, which attaches this one to the thread again.
    */
   worktreeReturn?: { checkout: string; checkoutReference: string }
+  /** User checkouts added to the thread, separate from Delta's joined mounts. */
+  additionalCheckouts?: { directory: string; reference: string }[]
   /** Local identity saved before membership, so a lost attach receipt cannot create another worktree. */
   pendingWorktree?: { directory: string; reference: string }
   /**
@@ -263,6 +265,8 @@ export type SessionState = {
   moving?: true
   /** The latest handling of a `worktrees` event; the next one waits for it. */
   mountRefresh?: Promise<void>
+  /** Accepted `/add-dir` commands are reconciled in order. */
+  addingDirectories?: Promise<void>
   /** Context rows for Claude that wait for a turn to end. */
   notes: string[]
   /**

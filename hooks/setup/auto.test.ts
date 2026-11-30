@@ -105,6 +105,42 @@ describe('automatic activation', () => {
     fake.expectClean()
   })
 
+  test('accepted /add-dir paths in one checkout attach it once without a Delta question', async ($, on) => {
+    const fake = fakeThreads(on)
+    on('classic.DirectoryAdded', () => ({}))
+    fake.files.set(POLICY, policy('organization', 'org-1'))
+    await startAuto($, fake)
+    fake.server.registered = true
+
+    const directory = '/work/secondary'
+    fake.checkoutRoot = directory
+    for (const child of ['src', 'tests'])
+      await $.classic.DirectoryAdded({ session_id: fake.session, directory: `${directory}/${child}`, source: 'slash_command' })
+    expect(binding(fake)).toMatchObject({
+      checkout: CHECKOUT,
+      additionalCheckouts: [{ directory, reference: expect.any(String) }],
+    })
+    expect(fake.activeCheckouts.has(directory)).toBe(true)
+    expect(fake.operations().filter((operation) => operation === 'attach')).toHaveLength(2)
+    expect(fake.questions).toHaveLength(0)
+    fake.expectClean()
+  })
+
+  test('an accepted /add-dir outside Git warns without stopping the recording', async ($, on) => {
+    const fake = fakeThreads(on)
+    on('classic.DirectoryAdded', () => ({}))
+    fake.files.set(POLICY, policy('private', 'org-1'))
+    await startAuto($, fake)
+
+    fake.failGit = true
+    await $.classic.DirectoryAdded({ session_id: fake.session, directory: '/notes', source: 'slash_command' })
+    expect(binding(fake).additionalCheckouts).toBeUndefined()
+    expect(fake.logs.join('\n')).toContain('Delta could not record files in /notes: It is not inside a Git checkout. Claude can still use it.')
+    expect((await $.prompt.submit(prompt('still working'))).drop).toBeUndefined()
+    expect(fake.operations().filter((operation) => operation === 'attach')).toHaveLength(1)
+    fake.expectClean()
+  })
+
   test('a failed joined-checkout lookup stops automatic recording but not Claude prompts', async ($, on) => {
     const fake = fakeThreads(on)
     fake.files.set(POLICY, policy('private', 'org-1'))

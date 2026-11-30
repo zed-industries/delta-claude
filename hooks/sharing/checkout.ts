@@ -5,20 +5,20 @@
  */
 import { finishProgress, setProgress } from '../band/band'
 import {
-  checkoutSyncing, hasWorktreeMount, requireContract, stopWorktreeMount, worktreeAttach, worktreeCreate,
+  checkoutSyncing, hasWorktreeMount, requireContract, stopWorktreeMount, threadStatus, worktreeAttach, worktreeCreate,
   worktreeDetach, worktreeList, worktreeMount,
 } from '../cli/delta-cli'
 import { classifyCommandFailure, DeltaCommandError } from '../cli/thread-commands'
 import { isJsonObject } from '../core/json'
 import { samePath } from '../core/paths'
 import {
-  activation, type Binding, load, pauseCheckout, pauseSessionHint, recoveryCommand, report, requests,
+  activation, type Binding, load, pauseCheckout, pauseSessionHint, producerOf, recoveryCommand, report, requests,
   resumeCheckout, save, serial, sessions, stateFor, stillActive,
 } from '../core/session-state'
 import type { Host } from '../core/host'
 import { errorText } from '../core/text'
 import { drain, recordsOffline } from '../recording/delivery'
-import { finishRestoredActivation } from '../setup/activation'
+import { autoActivating, finishRestoredActivation } from '../setup/activation'
 import { startParticipation } from './join'
 
 /**
@@ -70,6 +70,80 @@ export async function mountCheckout(
   return worktreeMount(host, { session, reference, directory: checkout, check })
 }
 
+/** Add a directory Claude accepted without changing its permissions or the primary checkout. */
+export async function addDirectory(host: Host, session: string, added: string) {
+  const runtime = sessions.get(session)
+  if (!runtime || activation.session !== session) return
+  const active = stillActive(session)
+  const task = (runtime.addingDirectories ?? Promise.resolve()).then(async () => {
+    await autoActivating.get(session)
+    const binding = runtime.binding
+    if (!active() || !binding?.snapshot || !binding.thread || binding.stopped || binding.continuedIn ||
+        binding.joinTransition || requests.join || requests.share) return
+    const thread = binding.thread
+    const check = async () => {
+      if (!active() || await host.session.id() !== session || !active() ||
+          runtime.binding?.thread !== thread || !runtime.binding.snapshot || requests.join || requests.share)
+        throw new Error('The Delta recording changed while the directory was being added')
+    }
+    const result = await host.process.run(['git', 'rev-parse', '--show-toplevel'], { cwd: added })
+    const directory = result.stdout.trim()
+    if (result.exitCode !== 0 || result.isStdoutTruncated || !directory)
+      throw new Error('It is not inside a Git checkout')
+    await check()
+    if ((binding.checkout && samePath(binding.checkout, directory)) ||
+        binding.mounts?.some((tree) => samePath(tree.directory, directory))) return
+    const existing = binding.additionalCheckouts?.find((tree) => samePath(tree.directory, directory))
+    const worktrees = existing && (await threadStatus(host, thread, producerOf(binding))).worktrees
+    const attached = worktrees?.status === 'available' &&
+      worktrees.items.some((tree) => tree.reference === existing?.reference)
+    if (attached && hasWorktreeMount(session, directory)) return
+    const reference = existing?.reference ?? await checkoutReference(host, directory, check)
+    // Import before attaching so a failed mount doesn't advertise an empty worktree.
+    await worktreeMount(host, { session, reference, directory, check })
+    try {
+      const attachedReference = attached ? reference : (await worktreeAttach(host, reference, thread, check)).reference
+      await serial(async () => {
+        const current = await load(host, session)
+        await check()
+        await save(host, {
+          ...current,
+          additionalCheckouts: [...(current.additionalCheckouts ?? []).filter((tree) =>
+            !samePath(tree.directory, directory)), { directory, reference: attachedReference }],
+        })
+      })
+    } catch (error) {
+      await stopWorktreeMount(session, directory).catch(() => {})
+      throw error
+    }
+    if (active()) await host.ui.log(`Delta is recording files in ${directory}.`, { to: 'transcript' })
+  }).catch(async (error) => {
+    // A closed surface may refuse the notice; later adds still need to run.
+    if (active()) await directoryFailure(host, added, error).catch(() => {})
+  })
+  runtime.addingDirectories = task
+  try { await task }
+  finally { if (runtime.addingDirectories === task) runtime.addingDirectories = undefined }
+}
+
+async function directoryFailure(host: Host, directory: string, error: unknown) {
+  const reason = errorText(managedCheckoutRefusal(error, directory)).replace(/[.\s]+$/, '')
+  await host.ui.log(`Delta could not record files in ${directory}: ${reason}. Claude can still use it.`, { to: 'transcript' })
+}
+
+/** Restore only this session's existing user checkouts; joined sessions get Delta's own mounts. */
+export async function restoreAdditionalCheckouts(host: Host, binding: Binding, check: () => Promise<void>) {
+  if (binding.joined) return
+  for (const checkout of binding.additionalCheckouts ?? []) {
+    await check()
+    try { await worktreeMount(host, { session: binding.session, ...checkout, check }) }
+    catch (error) {
+      await check()
+      await directoryFailure(host, checkout.directory, error)
+    }
+  }
+}
+
 /** Whether `binding`'s saved user checkout has no mount command in this process. */
 export function checkoutNeedsMount(session: string, binding: Binding): boolean {
   return !binding.joined && !!binding.checkout && !!binding.checkoutReference &&
@@ -99,10 +173,12 @@ export function beginRestoreCheckout(host: Host, session: string) {
       if (!owns()) return
       if (!binding.snapshot) await requireContract(host, session)
       if (!owns()) return
-      await mountCheckout(host, binding, async () => {
+      const check = async () => {
         if (!owns()) throw new Error('The session ended while its checkout was being restored')
-      })
+      }
+      await mountCheckout(host, binding, check)
       mounted = true
+      await restoreAdditionalCheckouts(host, binding, check)
       if (!owns()) return
       runtime.joinFailure = undefined
       if (binding.snapshot) {
