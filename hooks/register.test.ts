@@ -5,6 +5,7 @@ import { claudeVersionWarning } from './core/compatibility'
 import { transcriptCandidate } from './core/transcript'
 import { TITLE_POLL_DELAYS_MS } from './setup/activation'
 import { TITLE_WINDOW_BYTES } from './recording/title'
+import { TAIL_BYTES } from './sharing/transcript-rows'
 import { addRows, itemFingerprint, type PendingRow, RemoteView } from './watch/conversation'
 import {
   abovePrompt, ADA, bash, CHECKOUT, commandOutput, CONFIG, drawBandText, drawReady, expectNoSetupCommands,
@@ -4042,9 +4043,11 @@ describe('recording titles', () => {
     await fake.share($)
     await fake.settle()
     expect(titles(fake)).toEqual(['Fix the parser'])
-    // The first window held no title, so the next took in the whole file.
+    // The export reads where the transcript ends; the title's first window held no title, so the next
+    // took in the whole file.
+    const size = new TextEncoder().encode(fake.files.get(transcript)!).byteLength
     expect(fake.commands.filter((argv) => argv[0] === 'tail').map((argv) => argv[2])).toEqual([
-      `+${new TextEncoder().encode(fake.files.get(transcript)!).byteLength - TITLE_WINDOW_BYTES + 1}`, '+1',
+      `+${size - TAIL_BYTES + 1}`, `+${size - TITLE_WINDOW_BYTES + 1}`, '+1',
     ])
     fake.expectClean()
   })

@@ -267,8 +267,10 @@ export async function startConversation(host: Host, session: string): Promise<Th
     // This plugin alone writes the ledger; its thread and items are checked before it is used.
     const saved = await host.store.get(ledgerKey(session)) as Ledger | undefined
     if (!ownsStartup()) throw new Error('Thread watcher startup was cancelled')
-    feed.view = new RemoteView(thread, saved?.thread === thread && saved.items !== null && typeof saved.items === 'object'
-      ? saved : { thread, items: {} })
+    const resumed = saved?.thread === thread && saved.items !== null && typeof saved.items === 'object'
+    // Only a Claude-native fork has a copy of its parent's transcript. Joining starts a fresh session.
+    const inheritsFrom = stateFor(session).binding?.forkedFrom
+    feed.view = new RemoteView(thread, resumed ? saved : { thread, items: {} }, undefined, inheritsFrom)
     launched = true
     void consumeConversation(host, session, revision, cancel.signal, readiness).catch((error) => {
       if (!ownsStartup()) return

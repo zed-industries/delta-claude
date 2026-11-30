@@ -27,9 +27,11 @@ import {
 import { samePath } from '../core/paths'
 import {
   activation, type Binding, digest, isPaused, listStoreKeys, load, pauseCheckout, recoveryCommand, report, requests, resetRuntime,
-  save, serial, stateFor, type StopPoint, storedBinding,
+  save, serial, stateFor, type StopPoint, storedBinding, transcriptPathOf,
 } from '../core/session-state'
 import type { Host } from '../core/host'
+import { expectedTranscript } from '../core/transcript'
+import { lastRowId } from './transcript-rows'
 import { InteractionDismissedError, InteractionUnavailableError, invitationSummary, remoteRefusal } from '../setup/setup'
 import { type AudienceAnswer, chooseShareAudience, type ShareAudience } from './share-audience'
 import { snapshotMessages } from '../recording/snapshot'
@@ -401,7 +403,7 @@ async function share(host: Host, request: ShareRequest, binding: Binding, audien
  */
 async function stageMessages(
   host: Host, request: ShareRequest, root: string, messages: readonly ApiMessage[], id: (index: number) => string,
-  finish: (state: Binding) => Binding,
+  finish: (state: Binding, lastRecord: string | undefined) => Binding,
 ) {
   const { session } = request
   const runtime = stateFor(session)
@@ -412,14 +414,36 @@ async function stageMessages(
     let state = await load(host, session)
     await assertShareSession(host, request)
     const plans = recordsPlans(session)
+    let lastRecord: string | undefined
     for (const [index, message] of messages.entries()) {
       rememberToolResults(runtime.tools, message, plans)
       const updates = messageUpdates(message, id(index), results,
         { root, omitted: runtime.tools.omitted, plans })
-      for (const update of updates) state = await stageRecord(host, state, { update })
+      for (const update of updates) {
+        state = await stageRecord(host, state, { update })
+        const recordId = update.messageId ?? update.toolCallId
+        if (typeof recordId === 'string') lastRecord = recordId
+      }
     }
-    await save(host, finish(state))
+    await save(host, finish(state, lastRecord))
   })
+}
+
+/**
+ * The id of the last row in the session's transcript, which an export about to stage the conversation
+ * so far ends at. Undefined when the transcript cannot be read, which leaves the export unmarked.
+ */
+async function transcriptEnd(host: Host, session: string): Promise<string | undefined> {
+  try {
+    const path = transcriptPathOf(session) ?? await expectedTranscript(host, session)
+    return path && await host.fs.exists(path) ? await lastRowId(host, path) : undefined
+  } catch { return }
+}
+
+/** `binding` with an export that ended at `throughRow` with `lastRecord` added, when both are known. */
+function withExport(binding: Binding, throughRow: string | undefined, lastRecord: string | undefined): Binding {
+  if (!throughRow || !lastRecord) return binding
+  return { ...binding, exports: [...binding.exports ?? [], { throughRow, lastRecord }] }
 }
 
 /** Drop the bulk tool results an export staged; nothing records while one runs, so they are all its own. */
@@ -441,11 +465,12 @@ async function resumeAfterOff(host: Host, request: ShareRequest, root: string, s
   await assertShareSession(host, request)
   const since = await messagesSince(host, stoppedAt)
   await assertShareSession(host, request)
+  const throughRow = await transcriptEnd(host, session)
   try {
     // Named by the sequence the thread had reached, so a later pause never reuses an ID.
     await stageMessages(host, request, root, snapshotMessages(since ?? []),
-      (index) => `paused:${stoppedAt.sequence}:${index}`, (state) => {
-        const resumed: Binding = { ...state, snapshot: true }
+      (index) => `paused:${stoppedAt.sequence}:${index}`, (state, lastRecord) => {
+        const resumed: Binding = withExport({ ...state, snapshot: true }, throughRow, lastRecord)
         delete resumed.stopped
         return resumed
       })
@@ -490,11 +515,13 @@ async function exportHistory(host: Host, request: ShareRequest, root: string) {
     // Appends begun after the gate cannot reach the transcript until the snapshot is read.
     setProgress(host, 'Exporting earlier messages…', 'active', [2, 5])
     const snapshot = snapshotMessages(await host.session.apiMessages())
+    // Rows appended from now wait for the gate, so the transcript ends where the snapshot does.
+    const throughRow = await transcriptEnd(host, session)
     await assertShareSession(host, request)
     setProgress(host, `Exporting ${snapshot.length} earlier messages…`, 'active', [2, 5])
     // Snapshot only the normalized, post-compaction main conversation.
     await stageMessages(host, request, root, snapshot, (index) => `snapshot:${index}`,
-      (state) => ({ ...state, snapshot: true }))
+      (state, lastRecord) => withExport({ ...state, snapshot: true }, throughRow, lastRecord))
     stateFor(session).binding = await serial(() => load(host, session))
     // The agents that already ran become child threads too. A failure leaves them unrecorded
     // and never fails the share.

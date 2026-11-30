@@ -2,7 +2,7 @@ import { describe, expect, test, tier } from 'claude-code/testing'
 import {
   addRows, commentAction, commentDisplay, commentFingerprint, commentKey, commentQuote, conversationText,
   conversationWebLink, createdSubthread, DISPLAY_LIMIT, earlierItemsNotice, isDrawnItem, isMessageItem, itemAuthor, itemDisplay,
-  itemFingerprint, itemMarkdown, type Ledger, LEDGER_SAVE_INTERVAL, MARKDOWN_LIMIT, middleTruncate, OMITTED,
+  INHERITED, itemFingerprint, itemMarkdown, type Ledger, LEDGER_SAVE_INTERVAL, MARKDOWN_LIMIT, middleTruncate, OMITTED,
   omittedItemsRow, type PendingRow, personParagraphs, type QuotedLine, RemoteView, removedItemRow, renderComment,
   renderItem, type RowSink, SNAPSHOT_TAIL, THOUGHT,
 } from './conversation'
@@ -267,6 +267,33 @@ describe('remote view', () => {
     // A thought is drawn for the person alone, with nothing for Claude.
     expect(offered[1]).toEqual({ id: 'd', text: '', commandItem: 'd', quiet: true, personOnly: true })
     expect(view.ledger.items.d).toBe(THOUGHT)
+  })
+
+  test("a fork's inherited history is not shown again to a session that already holds its parent's", async () => {
+    const snapshot = (view: RemoteView) => {
+      view.upsert(item('Inherited question', { id: 'a' }))
+      view.upsert(item('Inherited answer', { id: 'b', kind: 'agent_message', after_id: 'a' }))
+      view.upsert(item('Forked from: Greeting', {
+        id: 'fork', kind: 'subthread_event', after_id: 'b',
+        content: { text: 'Forked from: Greeting', event: 'forked-from', thread_id: 'parent' },
+      }))
+      view.upsert(item('Asked in the fork', { id: 'c', after_id: 'fork' }))
+      view.endSnapshot()
+    }
+    const forked = new RemoteView('child', { thread: 'child', items: {} }, undefined, 'parent')
+    snapshot(forked)
+    expect((await rows(forked)).map(({ id }) => id)).toEqual(['c'])
+    expect(forked.ledger.items).toMatchObject({ a: INHERITED, b: INHERITED, fork: INHERITED })
+    // An inherited item edited later is in Claude's own transcript, so it gets no correction either.
+    forked.upsert(item('Edited inherited question', { id: 'a' }))
+    expect(await rows(forked)).toEqual([])
+
+    // A session that joins the fork, or one that held another thread, has none of it yet.
+    for (const inheritsFrom of [undefined, 'unrelated']) {
+      const joined = new RemoteView('child', { thread: 'child', items: {} }, undefined, inheritsFrom)
+      snapshot(joined)
+      expect((await rows(joined)).map(({ id }) => id)).toEqual(['a', 'b', 'fork', 'c'])
+    }
   })
 
   test('a live thought is drawn once when it completes, and never corrected', async () => {

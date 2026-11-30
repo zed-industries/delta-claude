@@ -80,6 +80,22 @@ export function createdSubthread(item: WatchItem): string | undefined {
   return /\bthread_id="([^"]+)"/.exec(tag)?.[1]
 }
 
+/**
+ * The ids of the items a fork of `parent` inherited, with the event that ends them: the event and every
+ * item before it, following `after_id`. Empty when `items` holds no such event.
+ */
+function inheritedItems(items: ReadonlyMap<string, WatchItem>, parent: string): Set<string> {
+  const marker = [...items.values()].find((item) =>
+    item.kind === 'subthread_event' && item.content.event === 'forked-from' && item.content.thread_id === parent)
+  const inherited = new Set<string>()
+  // The set also stops a malformed chain that loops.
+  for (let item = marker; item && !inherited.has(item.id);) {
+    inherited.add(item.id)
+    item = item.after_id === null ? undefined : items.get(item.after_id)
+  }
+  return inherited
+}
+
 /** Whether an item is drawn for the person as the plugin's own command output row. */
 export function isDrawnItem(item: WatchItem): boolean {
   return isMessageItem(item) || isEventItem(item) || item.kind === 'tool_call'
@@ -487,13 +503,15 @@ function escapeMarkup(text: string): string {
 
 /**
  * Remote items already added to Claude's transcript, each with the fingerprint of what was added,
- * `OMITTED` for a snapshot item left out of Claude's context, or `THOUGHT` for a thought settled for
- * the person alone. Neither of the last two is ever added or corrected.
+ * `OMITTED` for a snapshot item left out of Claude's context, `THOUGHT` for a thought settled for the
+ * person alone, or `INHERITED` for an item a fork inherited that Claude's transcript already holds.
+ * None of the last three is ever added or corrected.
  */
 export type Ledger = { thread: string; items: Record<string, string> }
 
 export const OMITTED = 'omitted'
 export const THOUGHT = 'thought'
+export const INHERITED = 'inherited'
 
 /** The id of the row standing in for a snapshot's omitted items; no item or comment has it. */
 const OMITTED_ROW = 'delta:omitted'
@@ -553,7 +571,14 @@ export class RemoteView {
   /** The omitted items whose stand-in row has not been offered yet. */
   private omitting: string[] = []
 
-  constructor(readonly thread: string, readonly ledger: Ledger, private readonly budget = SNAPSHOT_BUDGET) {}
+  /**
+   * `inheritsFrom` names a thread whose conversation Claude's context already holds: what a fork of it
+   * inherited is settled as `INHERITED` rather than shown again.
+   */
+  constructor(
+    readonly thread: string, readonly ledger: Ledger, private readonly budget = SNAPSHOT_BUDGET,
+    private readonly inheritsFrom?: string,
+  ) {}
 
   /** Start a connection's snapshot. */
   reset() {
@@ -630,6 +655,9 @@ export class RemoteView {
    */
   endSnapshot() {
     this.snapshotDone = true
+    if (this.inheritsFrom) {
+      for (const id of inheritedItems(this.items, this.inheritsFrom)) this.ledger.items[id] ??= INHERITED
+    }
     const unseen = [...this.unsettled].flatMap(([id, change]): { id: string; text: string; drawn: boolean; thought?: boolean }[] => {
       if (!change.quiet || this.ledger.items[id] !== undefined) return []
       const commentId = keyedComment(id)
@@ -684,8 +712,9 @@ export class RemoteView {
       const [id, change] = this.unsettled.entries().next().value!
       this.unsettled.delete(id)
       const known = this.ledger.items[id]
-      // Claude never read an omitted item or a thought, so it gets no row and no correction; a removal forgets it.
-      if (known === OMITTED || known === THOUGHT || this.omitted.has(id)) {
+      // Claude never read an omitted item or a thought, and has an inherited one in its own transcript, so
+      // none gets a row or a correction; a removal forgets it.
+      if (known === OMITTED || known === THOUGHT || known === INHERITED || this.omitted.has(id)) {
         if (known !== undefined && change.removed) delete this.ledger.items[id]
         continue
       }

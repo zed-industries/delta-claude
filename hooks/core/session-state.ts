@@ -116,6 +116,17 @@ export type Binding = {
   /** Where Claude last reported this session's transcript; a `/cd` can move it. */
   transcript?: string
   /**
+   * Where each batch a share or resume exported ended, oldest first. Exported records are named by
+   * their place in the batch rather than by transcript row, so a fork of this session finds the
+   * last one through the row the batch ended at.
+   */
+  exports?: ExportEnd[]
+  /**
+   * The thread whose conversation, through its fork into this session's thread, Claude copied into
+   * this session's transcript. The watch treats that inherited history as already in Claude's context.
+   */
+  forkedFrom?: string
+  /**
    * The session Claude Code continued this conversation in, as backgrounding does. That session
    * owns the binding, its outbox, and its mounts from then on; this one records nothing more.
    */
@@ -127,6 +138,9 @@ export type Binding = {
  * its first, and the sequence the thread had reached.
  */
 export type StopPoint = { reply?: string; sequence: number }
+
+/** The last transcript row an exported batch covered, and the id of its last record. */
+export type ExportEnd = { throughRow: string; lastRecord: string }
 
 /** The producer a binding records as; see {@link Binding.producer}. */
 export function producerOf(binding: { session: string; producer?: string }): string {

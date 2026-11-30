@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
-import { forkedMessages, forkOriginOf, forkPoints } from './fork'
+import { exportForkPoints, forkedMessages, forkOriginOf, forkPoints } from './fork'
 
 describe('forked conversations', () => {
   test("a fork names the session it was copied from, as /fork's and /branch's transcripts each say", () => {
@@ -47,7 +47,43 @@ describe('forked conversations', () => {
       user('g', 'Now the lexer'),
     ]
     expect(forkPoints(rows, new Set(['a', 'b', 'c', 'd', 'e', 'f'])))
-      .toEqual(['f:message:0', 'call-1', 'call-1', 'a:message:0'])
+      .toEqual(['f:message:0', 'call-1', 'a:message:0'])
+  })
+
+  test('an exported batch offers its last record where it ended, which no row of it names', () => {
+    const rows = [
+      user('a', 'Tell me a joke'),
+      assistant('b', [text('A joke')]),
+      user('share', '<command-name>/delta-share</command-name>'),
+      { type: 'system', uuid: 'shared' },
+      user('c', 'Another one'),
+      assistant('d', [text('Another joke')]),
+      user('e', 'One more'),
+    ]
+    const exports = [{ throughRow: 'share', lastRecord: 'snapshot:1:message:0' }]
+    // Forked right after the share: only the export's record can name the point.
+    expect(forkPoints(rows, new Set(['a', 'b', 'share', 'shared']), exports))
+      .toEqual(['snapshot:1:message:0', 'share:message:0', 'b:message:0', 'a:message:0'])
+    // Forked later: live rows come first, and the export stays a candidate behind them.
+    expect(forkPoints(rows, new Set(['a', 'b', 'share', 'shared', 'c', 'd']), exports))
+      .toEqual(['d:message:0', 'c:message:0', 'snapshot:1:message:0', 'share:message:0', 'b:message:0', 'a:message:0'])
+  })
+
+  test("a Desktop fork can keep the exported reply without copying the share command", () => {
+    const prompt = user('prompt', 'Reply with "A"')
+    const reply = { ...assistant('reply', [text('A')]), parentUuid: 'prompt' }
+    const copied = [
+      prompt, reply,
+      { type: 'attachment', uuid: 'attachment', parentUuid: 'reply' },
+      { type: 'system', subtype: 'stop_hook_summary', uuid: 'stop', parentUuid: 'attachment' },
+      { ...user('caveat', 'Local command caveat'), isMeta: true, parentUuid: 'stop' },
+    ]
+    const parent = [...copied, { ...user('share', '<command-name>/delta-share</command-name>'), parentUuid: 'caveat' }]
+    const exports = exportForkPoints(parent, [{ throughRow: 'share', lastRecord: 'snapshot:1:message:0' }])
+    const parentIds = new Set(parent.map(({ uuid }) => uuid))
+    expect(forkPoints(copied, parentIds, exports)).toEqual(['snapshot:1:message:0', 'reply:message:0', 'prompt:message:0'])
+    // A fork before the reply must not inherit that reply.
+    expect(forkPoints([prompt], parentIds, exports)).toEqual(['prompt:message:0'])
   })
 
   test("the fork's own messages are what follows the shared history, without framing nobody wrote", () => {

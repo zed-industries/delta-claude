@@ -9,7 +9,9 @@ import { requireContract, threadCreate } from '../cli/delta-cli'
 import { DeltaCommandError, FORK_CONTRACT_VERSION } from '../cli/thread-commands'
 import { isJsonObject } from '../core/json'
 import { samePath } from '../core/paths'
-import { type Binding, key, listStoreKeys, load, producerOf, save, serial, storedBinding, transcriptPathOf } from '../core/session-state'
+import {
+  type Binding, type ExportEnd, key, listStoreKeys, load, producerOf, save, serial, storedBinding, transcriptPathOf,
+} from '../core/session-state'
 import type { Host } from '../core/host'
 import { expectedTranscript } from '../core/transcript'
 import { messageUpdates } from '../recording/content'
@@ -17,13 +19,13 @@ import { stageRecord } from '../recording/delivery'
 import { snapshotMessages } from '../recording/snapshot'
 import { attachWorktree } from './checkout'
 import { checkoutRoot } from './share'
-import { FS_READ_LIMIT, readFrom } from '../recording/title'
+import { readRows } from './transcript-rows'
 
 /**
- * How many of the fork's last shared rows are tried as its fork point. A row the parent never recorded,
- * such as a slash command's, is skipped for the one before it.
+ * How many of the fork's last shared rows are tried as its fork point, one request each. A row the parent
+ * never recorded, such as a slash command's or one drawn from Delta, is skipped for the one before it.
  */
-const MAX_FORK_POINTS = 8
+const MAX_FORK_POINTS = 32
 /**
  * How much of a transcript's start, and then its end, is read to tell whether it is a fork. `/fork`
  * writes its `derived-from` row among the first rows and `/branch` marks the first rows it copies,
@@ -65,17 +67,49 @@ export function forkOriginOf(rows: readonly unknown[], session: string): ForkOri
 
 /**
  * The ids a fork point can be named by, latest first: for each message row the fork shares with its
- * parent, the id of the last record recording made of it. A fork keeps the ids of the rows it copies.
+ * parent, the id of the last record recording made of it, and where a batch the parent exported ended,
+ * that batch's last record. A fork keeps the ids of the rows it copies.
  */
-export function forkPoints(rows: readonly unknown[], parentRows: ReadonlySet<string>): string[] {
+export function forkPoints(
+  rows: readonly unknown[], parentRows: ReadonlySet<string>, exports: readonly ExportEnd[] = [],
+): string[] {
   const points: string[] = []
-  for (const { uuid, message } of messageRows(rows)) {
-    if (!parentRows.has(uuid)) continue
-    const last = messageUpdates(message, uuid).at(-1)
+  for (const row of rows) {
+    if (!isJsonObject(row) || typeof row.uuid !== 'string' || !parentRows.has(row.uuid)) continue
+    const entry = messageRow(row)
+    const last = entry && messageUpdates(entry.message, entry.uuid).at(-1)
     const id = last?.messageId ?? last?.toolCallId
     if (typeof id === 'string') points.push(id)
+    // An exported batch ends after every row it covered, so its last record is the later fork point.
+    for (const end of exports) if (end.throughRow === row.uuid) points.push(end.lastRecord)
   }
-  return points.reverse()
+  return [...new Set(points.reverse())]
+}
+
+/**
+ * Desktop can fork at the last reply without copying the share command. Move an export's bookmark
+ * back over Claude's bookkeeping, but never past a conversation row or an unknown boundary.
+ */
+export function exportForkPoints(parentRows: readonly unknown[], exports: readonly ExportEnd[]): ExportEnd[] {
+  const byId = new Map(parentRows.flatMap((row) =>
+    isJsonObject(row) && typeof row.uuid === 'string' ? [[row.uuid, row] as const] : []))
+  return exports.map((end) => {
+    let id = end.throughRow
+    const visited = new Set<string>()
+    while (!visited.has(id)) {
+      visited.add(id)
+      const row = byId.get(id)
+      if (!row) break
+      const entry = messageRow(row)
+      if (entry && snapshotMessages([entry.message]).length) return { ...end, throughRow: id }
+      const bookkeeping = row.type === 'attachment' ||
+        row.type === 'system' && row.subtype === 'stop_hook_summary' ||
+        row.type === 'user' && (row.isMeta === true || entry !== undefined)
+      if (!bookkeeping || typeof row.parentUuid !== 'string') break
+      id = row.parentUuid
+    }
+    return end
+  })
 }
 
 /**
@@ -83,28 +117,27 @@ export function forkPoints(rows: readonly unknown[], parentRows: ReadonlySet<str
  * which live recording names its records too.
  */
 export function forkedMessages(rows: readonly unknown[], parentRows: ReadonlySet<string>): MessageRow[] {
-  return messageRows(rows).flatMap(({ uuid, message }) => {
-    if (parentRows.has(uuid)) return []
+  return rows.flatMap((row) => {
+    const entry = messageRow(row)
+    if (!entry || parentRows.has(entry.uuid)) return []
     // Framing a person never wrote, such as a command's echo, is left out as a share's export leaves it.
-    const [kept] = snapshotMessages([message])
-    return kept ? [{ uuid, message: kept }] : []
+    const [kept] = snapshotMessages([entry.message])
+    return kept ? [{ uuid: entry.uuid, message: kept }] : []
   })
 }
 
 /** A transcript row holding a message of the conversation, and the row's id. */
 type MessageRow = { uuid: string; message: ApiMessage }
 
-function messageRows(rows: readonly unknown[]): MessageRow[] {
-  return rows.flatMap((row) => {
-    if (!isJsonObject(row) || typeof row.uuid !== 'string' || row.isMeta === true) return []
-    if (row.type !== 'user' && row.type !== 'assistant') return []
-    const message = row.message
-    if (!isJsonObject(message)) return []
-    const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content
-    if (!Array.isArray(content)) return []
-    // Transcript rows hold the Messages API content that recording converts.
-    return [{ uuid: row.uuid, message: { role: row.type, content } as ApiMessage }]
-  })
+function messageRow(row: unknown): MessageRow | undefined {
+  if (!isJsonObject(row) || typeof row.uuid !== 'string' || row.isMeta === true) return
+  if (row.type !== 'user' && row.type !== 'assistant') return
+  const message = row.message
+  if (!isJsonObject(message)) return
+  const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content
+  if (!Array.isArray(content)) return
+  // Transcript rows hold the Messages API content that recording converts.
+  return { uuid: row.uuid, message: { role: row.type, content } as ApiMessage }
 }
 
 /** Whether Claude forked `session` from a session that records into Delta. */
@@ -124,9 +157,11 @@ export async function adoptFork(host: Host, session: string, isCurrent: () => bo
   const ownCheckout = await forkCheckout(host, parent)
   if (!isCurrent()) return
   const rows = await readRows(host, transcript)
-  const parentRows = new Set((await readRows(host, parent.transcript)).flatMap((row) =>
+  const parentTranscript = await readRows(host, parent.transcript)
+  const parentRows = new Set(parentTranscript.flatMap((row) =>
     isJsonObject(row) && typeof row.uuid === 'string' ? [row.uuid] : []))
-  const points = forkPoints(rows, parentRows)
+  const points = forkPoints(rows, parentRows,
+    parent.exports?.length ? exportForkPoints(parentTranscript, parent.exports) : [])
   let created: Awaited<ReturnType<typeof threadCreate>> | undefined
   for (const after of points.slice(0, MAX_FORK_POINTS)) {
     if (!isCurrent()) return
@@ -155,7 +190,7 @@ export async function adoptFork(host: Host, session: string, isCurrent: () => bo
     const current = await load(host, session)
     if (current.thread || !isCurrent()) return
     let forked: Binding = {
-      ...current, thread, ...locator ? { locator } : {}, snapshot: true, transcript,
+      ...current, thread, ...locator ? { locator } : {}, snapshot: true, transcript, forkedFrom: parent.thread,
       ...checkout.checkout ? { checkout: checkout.checkout } : {},
       ...checkout.checkoutReference ? { checkoutReference: checkout.checkoutReference } : {},
       ...parent.autoUpload ? { autoUpload: parent.autoUpload } : {},
@@ -226,22 +261,4 @@ async function recordedForkOf(host: Host, session: string): Promise<RecordedFork
   try { if (await requireContract(host, session) < FORK_CONTRACT_VERSION) return }
   catch { return }
   return { transcript, origin, parent }
-}
-
-/**
- * The rows of the transcript at `path` from byte `offset`, or of about `limit` bytes from there, where
- * the read stops; a line that does not parse, such as a window's cut first or last line, is left out.
- */
-async function readRows(host: Host, path: string, { offset = 0, limit = Infinity } = {}): Promise<unknown[]> {
-  let text = ''
-  try { await readFrom(host, path, offset, (piece) => { text += piece; return text.length < limit }) }
-  catch {
-    if ((await host.fs.stat(path)).size > FS_READ_LIMIT) throw new Error(`${path} is too large to read`)
-    text = await host.fs.read(path)
-  }
-  return text.split('\n').flatMap((line) => {
-    if (!line.trim()) return []
-    try { return [JSON.parse(line) as unknown] }
-    catch { return [] }
-  })
 }
