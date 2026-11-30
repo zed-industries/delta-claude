@@ -4,18 +4,36 @@ import { forkedMessages, forkOriginOf, forkPoints } from './fork'
 describe('forked conversations', () => {
   test("a fork names the session it was copied from, as /fork's and /branch's transcripts each say", () => {
     expect(forkOriginOf([
-      { type: 'agent-name', agentName: 'Parser fix ⑂ try the lexer' },
-      { type: 'derived-from', sessions: [{ type: 'claude_code_session', id: 'parent', via: 'background' }] },
+      { type: 'agent-name', sessionId: 'child', agentName: 'Parser fix ⑂ try the lexer' },
+      { type: 'derived-from', sessionId: 'child',
+        sessions: [{ type: 'claude_code_session', id: 'parent', via: 'background' }] },
       user('a', 'Fix the parser'),
-    ])).toEqual({ parent: 'parent', name: 'Parser fix ⑂ try the lexer' })
-    expect(forkOriginOf([{ ...user('a', 'Fix the parser'), forkedFrom: { sessionId: 'parent', messageUuid: 'a' } }]))
-      .toEqual({ parent: 'parent' })
-    expect(forkOriginOf([user('a', 'Fix the parser'), assistant('b', [text('Done')])])).toBeUndefined()
+    ], 'child')).toEqual({ parent: 'parent', name: 'Parser fix ⑂ try the lexer' })
+    expect(forkOriginOf([
+      { ...user('a', 'Fix the parser'), sessionId: 'child', forkedFrom: { sessionId: 'parent', messageUuid: 'a' } },
+    ], 'child')).toEqual({ parent: 'parent' })
+    expect(forkOriginOf([user('a', 'Fix the parser'), assistant('b', [text('Done')])], 'child')).toBeUndefined()
     // `claude --bg` names the session that launched it, which it copied nothing from.
     expect(forkOriginOf([
-      { type: 'derived-from', sessions: [{ type: 'claude_code_session', id: 'launcher', via: 'launch' }] },
+      { type: 'derived-from', sessionId: 'child', sessions: [{ type: 'claude_code_session', id: 'launcher', via: 'launch' }] },
       user('a', 'Fix the parser'),
-    ])).toBeUndefined()
+    ], 'child')).toBeUndefined()
+  })
+
+  test('a Desktop fork of a fork waits for its own marker and uses the immediate parent', () => {
+    const source = (id: string, via: string) => ({ type: 'claude_code_session', id, via })
+    const ancestry = [source('original', 'fork'), source('original', 'clear'), source('original', 'launch')]
+    const inherited = [
+      { ...user('a', 'Copied prompt'), sessionId: 'first-fork', forkedFrom: { sessionId: 'original', messageUuid: 'a' } },
+      { type: 'derived-from', sessionId: 'first-fork', sessions: ancestry },
+    ]
+    expect(forkOriginOf(inherited, 'second-fork')).toBeUndefined()
+    expect(forkOriginOf([
+      ...inherited,
+      { type: 'derived-from', sessionId: 'second-fork', sessions: [
+        ...ancestry, source('first-fork', 'fork'), source('first-fork', 'clear'), source('original', 'launch'),
+      ] },
+    ], 'second-fork')).toEqual({ parent: 'first-fork' })
   })
 
   test('fork points are the shared rows, latest first, named as recording names their last record', () => {

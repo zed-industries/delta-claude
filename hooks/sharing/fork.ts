@@ -41,19 +41,20 @@ const COPIED_VIA = new Set(['fork', 'background', 'branch'])
 export type ForkOrigin = { parent: string; name?: string }
 
 /**
- * Where a transcript's conversation was forked from. `/fork` writes a `derived-from` row naming the
- * session it copied; `/branch` marks each copied row with `forkedFrom`.
+ * Where this session was forked from, ignoring markers inherited in the copied transcript.
+ * `/fork` writes a `derived-from` row; `/branch` stamps its copied rows with `forkedFrom`.
  */
-export function forkOriginOf(rows: readonly unknown[]): ForkOrigin | undefined {
+export function forkOriginOf(rows: readonly unknown[], session: string): ForkOrigin | undefined {
   let parent: string | undefined
   let name: string | undefined
   for (const row of rows) {
-    if (!isJsonObject(row)) continue
+    if (!isJsonObject(row) || row.sessionId !== session) continue
     if (row.type === 'agent-name' && typeof row.agentName === 'string' && row.agentName.trim()) name = row.agentName
     if (parent) continue
     if (row.type === 'derived-from' && Array.isArray(row.sessions)) {
-      const source = row.sessions.find((entry) => isJsonObject(entry) && entry.type === 'claude_code_session' &&
-        typeof entry.via === 'string' && COPIED_VIA.has(entry.via))
+      // Desktop lists inherited sources first, then appends the immediate parent.
+      const source = row.sessions.findLast((entry) => isJsonObject(entry) && entry.type === 'claude_code_session' &&
+        typeof entry.id === 'string' && entry.id !== session && typeof entry.via === 'string' && COPIED_VIA.has(entry.via))
       if (isJsonObject(source) && typeof source.id === 'string') parent = source.id
     } else if (isJsonObject(row.forkedFrom) && typeof row.forkedFrom.sessionId === 'string') {
       parent = row.forkedFrom.sessionId
@@ -212,10 +213,10 @@ async function recordedForkOf(host: Host, session: string): Promise<RecordedFork
     if (!await anyForkParent(host, session)) return
     transcript = transcriptPathOf(session) ?? await expectedTranscript(host, session)
     if (!transcript || !await host.fs.exists(transcript)) return
-    origin = forkOriginOf(await readRows(host, transcript, { limit: FORK_WINDOW_BYTES }))
+    origin = forkOriginOf(await readRows(host, transcript, { limit: FORK_WINDOW_BYTES }), session)
     const size = origin ? 0 : (await host.fs.stat(transcript)).size
     if (size > FORK_WINDOW_BYTES) {
-      origin = forkOriginOf(await readRows(host, transcript, { offset: size - FORK_WINDOW_BYTES }))
+      origin = forkOriginOf(await readRows(host, transcript, { offset: size - FORK_WINDOW_BYTES }), session)
     }
   } catch { return }
   if (!origin) return
