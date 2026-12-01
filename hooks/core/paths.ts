@@ -22,3 +22,11 @@ export function isWithin(path: string, directory: string): boolean {
   const outer = pathKey(directory, path).replace(/\/+$/, '')
   return inner === outer || inner.startsWith(`${outer}/`)
 }
+
+/** Whether a value names an absolute filesystem path on Unix or Windows, without touching disk. */
+export function isAbsolutePath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.includes('\0')) return false
+  if (value.startsWith('/')) return true
+  const path = pathKey(value)
+  return /^[a-z]:\//i.test(path) || /^\/\/[^/]+\/[^/]+(?:\/|$)/.test(path)
+}

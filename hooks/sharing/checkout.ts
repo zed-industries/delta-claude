@@ -10,10 +10,10 @@ import {
 } from '../cli/delta-cli'
 import { classifyCommandFailure, DeltaCommandError } from '../cli/thread-commands'
 import { isJsonObject } from '../core/json'
-import { samePath } from '../core/paths'
+import { isAbsolutePath, samePath } from '../core/paths'
 import {
-  activation, type Binding, load, pauseCheckout, pauseSessionHint, producerOf, recoveryCommand, report, requests,
-  resumeCheckout, save, serial, sessions, stateFor, stillActive,
+  activation, type Binding, type HookEvent, load, pauseCheckout, pauseSessionHint, producerOf, recoveryCommand,
+  report, requests, resumeCheckout, save, serial, sessions, stateFor, stillActive,
 } from '../core/session-state'
 import type { Host } from '../core/host'
 import { errorText } from '../core/text'
@@ -68,6 +68,32 @@ export async function mountCheckout(
   const { session, checkout, checkoutReference: reference } = binding
   if (!checkout || !reference) throw new Error('This session has no attached checkout to mount')
   return worktreeMount(host, { session, reference, directory: checkout, check })
+}
+
+/** Observe grants Desktop sends through flag settings instead of raising `DirectoryAdded`. */
+export async function observeDesktopDirectories(host: Host, event: HookEvent<'settings.read'>) {
+  if (event.source !== undefined || await host.env.entrypoint() !== 'claude-desktop') return
+  const session = await host.session.id()
+  const runtime = stateFor(session)
+  const { granted, added } = desktopGrantChanges(event.layers, runtime.desktopDirectoryGrants)
+  runtime.desktopDirectoryGrants = granted
+  if (!added.length || activation.session !== session) return
+  // Return the settings before doing any Delta I/O; Claude is still applying the permission update.
+  host.clock.after(0, () => {
+    if (sessions.get(session) !== runtime) return
+    const current = runtime.desktopDirectoryGrants ?? []
+    for (const path of added)
+      if (current.some((grant) => samePath(grant, path))) void addDirectory(host, session, path)
+  })
+}
+
+/** Only changes to the host's flag layer count; the first snapshot is a baseline. */
+export function desktopGrantChanges(layers: HookEvent<'settings.read'>['layers'], previous?: readonly string[]) {
+  const permissions = layers.find((layer) => layer.source === 'flag')?.settings.permissions
+  const directories = isJsonObject(permissions) ? permissions.additionalDirectories : undefined
+  const granted = Array.isArray(directories) ? directories.filter(isAbsolutePath) : []
+  const added = previous ? granted.filter((path) => !previous.some((existing) => samePath(existing, path))) : []
+  return { granted, added }
 }
 
 /** Add a directory Claude accepted without changing its permissions or the primary checkout. */

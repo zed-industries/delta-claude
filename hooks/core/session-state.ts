@@ -267,6 +267,8 @@ export type SessionState = {
   mountRefresh?: Promise<void>
   /** Accepted `/add-dir` commands are reconciled in order. */
   addingDirectories?: Promise<void>
+  /** Last Desktop flag-layer directory grants; the first read is only a baseline. */
+  desktopDirectoryGrants?: string[]
   /** Context rows for Claude that wait for a turn to end. */
   notes: string[]
   /**
