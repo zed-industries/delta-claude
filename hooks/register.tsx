@@ -10,9 +10,8 @@ import { completeTurn, recordRow, recordToolCall, startTurn } from './recording/
 import { forgetContract } from './cli/delta-cli'
 import type { Host } from './core/host'
 import { withQuestionHints } from './setup/interaction'
-import { followEnterWorktree, followExitWorktree } from './sharing/checkout'
+import { addDirectory, followEnterWorktree, followExitWorktree, observeDesktopDirectories } from './sharing/checkout'
 import { releaseOnEnd } from './sharing/join'
-import { addDirectory } from './sharing/checkout'
 import { admitPrompt } from './recording/prompt'
 import { recheckPluginUpdates, startPluginUpdates, stopPluginUpdates } from './plugin-update/updates'
 import { showAnswer, shownItemId } from './watch/row-delivery'
@@ -266,6 +265,13 @@ export function register(on: On) {
     void $.session.id().then((session) => followTranscript(host, session)).catch(() => {})
     return result
   }).catch(async ($, e, next) => { await logHookFailure($, '/rename', next.error); return next(e) })
+
+  on('settings.read', async ($, e, next) => {
+    const host = hostOf($)
+    const settings = await next(e)
+    await observeDesktopDirectories(host, e)
+    return settings
+  }).catch(async ($, e, next) => { await logHookFailure($, 'settings.read', next.error); return next(e) })
 
   on('classic.DirectoryAdded', async ($, e, next) => {
     const host = hostOf($)

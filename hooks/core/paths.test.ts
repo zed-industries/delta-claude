@@ -1,5 +1,13 @@
 import { expect, test } from 'claude-code/testing'
-import { isWithin, samePath } from './paths'
+import { isAbsolutePath, isWithin, samePath } from './paths'
+
+test('absolute paths require a Unix root, Windows drive root, or UNC share', () => {
+  for (const path of ['/', '/work/my repo', 'C:/work/repo', String.raw`C:\repo`, String.raw`\\server\share`,
+    String.raw`\\?\C:\repo`, String.raw`\\?\UNC\server\share\repo`])
+    expect(isAbsolutePath(path)).toBe(true)
+  for (const path of [null, 42, '', 'repo', 'C:repo', String.raw`\repo`, String.raw`\\server`, '/repo\0suffix'])
+    expect(isAbsolutePath(path)).toBe(false)
+})
 
 test('a path is within a directory it equals or lies under, never one its name merely starts with', () => {
   expect(isWithin('/repo', '/repo')).toBe(true)
