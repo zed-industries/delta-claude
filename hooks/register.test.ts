@@ -3289,6 +3289,22 @@ describe('remote activity', () => {
     fake.expectClean()
   })
 
+  test('a message row is set apart by a blank line in the terminal, and drawn as before on desktop', async ($, on) => {
+    const fake = fakeThreads(on)
+    await $.session.start(sessionStart)
+    await fake.share($)
+    fake.upsert(remoteItem('Hello', { id: 'm' }))
+    await fake.settle()
+    await drawReady($, fake)
+    const terminal = await $.ui.render(commandOutput('show m', 'x')) as any
+    const desktop = await $.ui.render({ ...commandOutput('show m', 'x'), surface: 'desktop' }) as any
+    expect(JSON.stringify(terminal)).toContain('(person)')
+    expect(JSON.stringify(desktop)).toContain('(person)')
+    expect(terminal.props.marginTop).toBe(1)
+    expect(desktop.props.marginTop).toBe(0)
+    fake.expectClean()
+  })
+
   test('the internal show form is only answered for the plugin itself; typing it gets the usage text', async ($, on) => {
     const fake = fakeThreads(on)
     await $.session.start(sessionStart)

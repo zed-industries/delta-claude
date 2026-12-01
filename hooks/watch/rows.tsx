@@ -301,7 +301,7 @@ export async function drawRow(
     const target = view.commentTarget(comment)
     const reply = comment.chain !== comment.id
     const quoted = commentQuote(comment, parent, target, view.items, (e.viewport?.columns ?? 80) - 2)
-    return <Box flexDirection="column">
+    return <Box flexDirection="column" marginTop={e.surface === 'terminal' ? 1 : 0}>
       <Text wrap="truncate-end">
         {reply ? <Text dimColor>{'↳ '}</Text> : null}
         <Text bold color={personColor(personKey(comment.author))}>{commentAuthor(comment)}</Text>
@@ -353,7 +353,7 @@ export async function drawRow(
       {statusText ? <Text color={status === 'failed' ? 'red' : 'yellow'}>{statusText}</Text> : null}
     </Text>
   }
-  return <Box flexDirection="column">
+  return <Box flexDirection="column" marginTop={e.surface === 'terminal' ? 1 : 0}>
     <Box flexDirection="row" columnGap={1}>
       <Text bold color={authorColor(item)}>{itemAuthor(item)}</Text>
       <Text dimColor>{agent ? '(agent)' : '(person)'}</Text>
