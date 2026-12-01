@@ -1,7 +1,7 @@
 /**
  * The `/delta` command and its dedicated forms: parsing, the menu, and running each action.
  */
-import { activate, noticeSession, refreshReminder, sessionBegun } from './activation'
+import { activate, noticeSession, sessionBegun } from './activation'
 import { setProgress, showUpdateProgress } from '../band/band'
 import { type CommandForm, orgCommand, threadStatus } from '../cli/delta-cli'
 import { chooseDeltaAction, type MenuStart } from './delta-menu'
@@ -30,7 +30,6 @@ async function setupCommand(host: Host): Promise<string> {
   try { await activateForCommand(host, await host.session.id()) }
   catch (error) { return `Delta couldn't start setup: ${errorText(error)}` }
   const outcome = await runSetupWizard(setupEnv(host), claudeInteraction(host))
-  if (outcome.status === 'wrote') await refreshReminder(host, await host.session.id())
   return outcome.text
 }
 

@@ -22,14 +22,6 @@ function seedEnded(store: Map<string, unknown>, id: string, overrides: Record<st
   store.set(`appended:${id}`, { thread: 't', items: {} })
 }
 
-type ReminderKind = 'manual' | 'none'
-
-/** The reminder the band shows a session Delta does not sync, by what it tells the person. */
-async function reminderKind($: Engine): Promise<ReminderKind> {
-  const band = await drawBandText($)
-  return band.includes('Not syncing') && band.includes('/delta-share') ? 'manual' : 'none'
-}
-
 /** Claude's reply `text`, as the conversation Claude reads holds it. */
 function reply(text: string) {
   return { role: 'assistant' as const, content: [{ type: 'text' as const, text }] }
@@ -407,79 +399,19 @@ describe('automatic activation', () => {
     expect(fake.store.get(offered)).toBe(false)
   })
 
-  const reminderCases: { name: string; source?: string; expected: ReminderKind; arrange?: (fake: ReturnType<typeof fakeThreads>) => void }[] = [
-    // The startup offer asks about setup; the band doesn't nudge toward it all session.
-    { name: 'an unconfigured checkout gets none', expected: 'none' },
-    { name: 'a Manual checkout is told how to share, not to set up', expected: 'manual',
-      arrange: (fake) => { fake.files.set(POLICY, policy('manual')) } },
-    { name: 'a headless session gets none', expected: 'none', arrange: (fake) => { fake.surfaces = [] } },
-    { name: 'a session with an unfinished join gets none', source: 'resume', expected: 'none',
-      arrange: (fake) => { seedResumed(fake, { snapshot: false, joinTransition: { locator: 'x' } }) } },
-  ]
-  for (const { name, source, expected, arrange } of reminderCases) test(`band reminder: ${name}`, async ($, on) => {
-    const fake = fakeThreads(on)
-    fake.organizations = [{ id: 'org-1', name: 'Zed', current: true }]
-    fake.answerQuestion = async () => ({ result: { answers: {} } })
-    arrange?.(fake)
-    await startAuto($, fake, source)
-    expect(await reminderKind($)).toBe(expected)
-    // The reminder lives on the band; the transcript never carries a line that a later share makes stale.
-    expect(fake.logs.some((log) => log.includes('Not syncing') || log.includes('Not set up'))).toBe(false)
-  })
-
-  test('manual sync is indicated only at launch, not after turns, setup, or session switches', async ($, on) => {
+  test('a Manual session has no idle band but shows Syncing once shared and on resume', async ($, on) => {
     const fake = fakeThreads(on)
     fake.files.set(POLICY, policy('manual'))
     await startAuto($, fake)
     const ui = await $.ui.mount({ ...abovePrompt, plugin: 'delta' })
-    expect(await ui.find({ text: 'Not syncing', type: 'Text' })).toBeDefined()
-    for (const id of ['first', 'second']) {
-      expect((await $.prompt.submit(prompt(id))).drop).toBeUndefined()
-      await $.turn.start(turnStart(id, id))
-      expect(await ui.find({ text: 'Not syncing', type: 'Text' })).toBeUndefined()
-      await $.turn.complete(turnComplete(id))
-      expect(await reminderKind($)).toBe('none')
-    }
-    // Saving manual mode again must not bring the startup reminder back.
-    fake.answerQuestion = (question: any) => {
-      const { question: text, header } = question.questions[0]
-      return { result: { answers: { [text]: header === 'Team' ? 'Zed' : 'Manual' } } }
-    }
-    expect((await $.command.run(typedDelta('setup'))).text).toContain('Saved Manual with Zed')
-    expect(await reminderKind($)).toBe('none')
-    for (const reason of ['clear', 'clear', 'resume'] as const) {
-      await $.session.end({ ...sessionEnd(fake.session), reason })
-      fake.session = `${fake.session}-${reason}`
-      await $.session.append(clearRow as never)
-      await fake.settle()
-      await fake.advance(0)
-      expect(await reminderKind($)).toBe('none')
-    }
-    await $.session.end(sessionEnd(fake.session))
-    fake.session = 'another-manual-session'
-    await startAuto($, fake)
-    expect(await reminderKind($)).toBe('manual')
-    fake.expectClean()
-  })
-
-  test('the band switches from its reminder to Syncing as soon as the session is shared, and stays so on resume', async ($, on) => {
-    const fake = fakeThreads(on)
-    fake.files.set(POLICY, policy('manual'))
-    await startAuto($, fake)
-    expect(await reminderKind($)).toBe('manual')
-    // The share's own question is answered as the fake answers it by default: with the organization.
-    fake.answerQuestion = undefined
-    // While the share runs, its progress takes the reminder's place.
+    expect(await ui.find({ key: 'band' })).toBeUndefined()
     await $.command.run(shareCommand)
-    expect(await reminderKind($)).toBe('none')
     await fake.settle()
     await fake.advance(0)
     await fake.settle()
-    expect(await reminderKind($)).toBe('none')
     expect(await drawBandText($)).toContain('Syncing')
     await $.session.end(sessionEnd(fake.session))
     await startAuto($, fake, 'resume')
-    expect(await reminderKind($)).toBe('none')
     expect(await drawBandText($)).toContain('Syncing')
   })
 
@@ -1102,8 +1034,6 @@ describe('setup dialogs and notices', () => {
     await $.session.start(sessionStart)
     const { text } = await $.command.run({ ...typedDelta('setup') } as never)
     expect(JSON.parse(fake.files.get(POLICY)!)).toEqual({ threads: { mode: 'private', organization: 'org-1' } })
-    // The setting starts with the next session, so the band now says this one isn't syncing.
-    expect(await reminderKind($)).toBe('manual')
     // The answer names what was saved.
     expect(text).toContain('Saved Private sync with Zed to .delta/settings.json')
     fake.expectClean()
@@ -1268,7 +1198,7 @@ describe('setup dialogs and notices', () => {
     fake.expectClean()
   })
 
-  test('accepting the startup offer signs in before setup and updates the band once it saves', async ($, on) => {
+  test('accepting the startup offer signs in before saving setup', async ($, on) => {
     const fake = fakeThreads(on)
     fake.authReplies = [
       { status: 'signed_out' },
@@ -1286,7 +1216,6 @@ describe('setup dialogs and notices', () => {
     await startAuto($, fake)
     expect(fake.authCalls.map((argv) => argv[3])).toEqual(['status', 'login', 'wait'])
     expect(JSON.parse(fake.files.get(POLICY)!)).toEqual({ threads: { mode: 'manual', organization: 'org-1' } })
-    expect(await reminderKind($)).toBe('manual')
   })
 
   test('the onboarding offer is shown once per repository, then never again', async ($, on) => {

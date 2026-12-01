@@ -196,12 +196,13 @@ describe('plugin updates', () => {
   test('the status band fits an update notice and its buttons in the second row', async ($, on) => {
     const fake = fakeThreads(on)
     fake.pluginInstalled = true
-    fake.files.set(`${CHECKOUT}/.delta/settings.json`, '{"threads":{"mode":"manual"}}')
+    fake.files.set(POLICY, policy('manual'))
     await $.session.start(sessionStart)
+    await fake.share($)
     await fake.advance(0)
     const ui = await $.ui.mount({ ...abovePrompt, plugin: 'delta', props: { ...abovePrompt.props, maxRows: 2 } })
     const bar = await ui.find({ key: 'bar' })
-    expect(bar?.text).toContain('Not syncing')
+    expect(bar?.text).toContain('Syncing')
     expect(bar?.children).toMatchObject([
       { type: 'Box', props: { key: 'band' } },
       { type: 'Box', props: { key: 'plugin-update-row', flexDirection: 'row', height: 1 } },
@@ -3477,8 +3478,8 @@ describe('the status band', () => {
       await survey.unmount()
       const beforeDraw = downstreamDraws
       const shown = await mount()
-      const label = state === 'manual' ? 'Not syncing' : 'Syncing'
-      expect(await shown.find({ text: label })).toBeDefined()
+      if (state === 'syncing') expect(await shown.find({ text: 'Syncing' })).toBeDefined()
+      else expect(await shown.find({ key: 'band' })).toBeUndefined()
       expect(downstreamDraws).toBe(beforeDraw + 1)
       expect(await shown.find({ text: 'hello from the downstream band' })).toBeDefined()
     })
@@ -3493,10 +3494,11 @@ describe('the status band', () => {
     const fake = fakeThreads(on)
     fake.files.set(POLICY, policy('manual'))
     await $.session.start(sessionStart)
+    await fake.share($)
     await fake.settle()
     for (const surface of ['terminal', 'desktop'] as const) {
       const ui = await $.ui.mount({ ...abovePrompt, surface, plugin: 'delta' })
-      expect(await ui.find({ text: 'Not syncing' })).toBeDefined()
+      expect(await ui.find({ text: 'Syncing' })).toBeDefined()
       expect(JSON.stringify(await ui.drawn())).not.toContain('"type":"engine"')
       await ui.unmount()
     }

@@ -18,8 +18,6 @@ export type StatusState = {
   connection: 'stopped' | 'connecting' | 'live' | 'retrying'
   /** This session's conversation and checkout are being captured for Delta, uploaded or still queued. */
   recording?: boolean
-  /** A session Delta does not sync: what the band says instead, and the command that changes it. */
-  reminder?: { text: string; command: string }
   /** A dropped watch that outlasted its grace; within it the band is told the watch is live. */
   reconnecting?: boolean
   turn: TurnStatus
@@ -62,8 +60,7 @@ export type BandView = {
   mark: StatusSegment
   /**
    * The name beside the mark, which says `Syncing` while the session is captured, `Paused` while its
-   * sharing is paused, and nothing more beside another failure's mark; or a session's reminder and its
-   * command while it is not captured. It never gives way.
+   * sharing is paused. It never gives way.
    */
   label: StatusSegment[]
   /**
@@ -353,8 +350,6 @@ export function renderBand(state: StatusState, layout: { columns: number; termin
       : layout.terminal && failure && layout.rows === 1 ? [{ text: ' · Error' }]
       : layout.terminal && !failure && state.reconnecting ? [{ text: ' · Offline' }]
       : state.recording && !failure ? [{ text: ' · ', dim: true }, { text: 'Syncing' }]
-      : state.recording ? []
-      : state.reminder ? [{ text: ' · ', dim: true }, { text: state.reminder.text }, { text: `  ${state.reminder.command}`, dim: true }]
       : []]
   const detail = failure ? [{ text: failure, color: 'red' }]
     : state.retryReason ? [{ text: `Retrying: ${state.retryReason}`, color: 'yellow' }] : undefined

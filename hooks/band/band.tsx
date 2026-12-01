@@ -1,6 +1,6 @@
 /**
  * The band above the prompt: what it says about the watched thread, a running share, join or
- * installation update, plugin releases, sync reminders, and its spinner, reconnect and copied-link timers.
+ * installation update, plugin releases, and its spinner, reconnect and copied-link timers.
  */
 import type { RenderSurface, TextProps, Timer } from 'claude-code'
 import { conversationWebLink, itemAuthor, THOUGHT_KIND, toolCallParts } from '../watch/conversation'
@@ -147,30 +147,9 @@ export function clearProgress(host: Host) {
   host.ui.invalidate()
 }
 
-/**
- * Whether the band has a Delta status to draw: a live watch, a share or join step, a failure, or the
- * reminder of a session Delta does not sync.
- */
+/** Whether the band has a Delta status to draw: a watch, an operation, or an error. */
 function statusShown(): boolean {
-  return !!watchedSession() || !!currentProgress() || !!watchStatus().error || !!activeReminder()
-}
-
-/** How the band reminds a session Delta does not sync in a checkout set up to sync only when shared. */
-export type SyncReminder = 'manual'
-const REMINDERS: Record<SyncReminder, { text: string; command: string }> = {
-  manual: { text: 'Not syncing', command: '/delta-share' },
-}
-
-/**
- * The active session's reminder, while the band has nothing else to say. A running share or join,
- * a failure, or an unfinished join takes its place, and a syncing session's band says `Syncing`
- * instead. The manual-sync reminder only shows before the first turn, not after a session switch.
- */
-function activeReminder(): { text: string; command: string } | undefined {
-  const runtime = sessions.get(activation.session)
-  if (!runtime?.reminder || currentProgress() || watchStatus().error || runtime.binding?.joinTransition) return
-  if (runtime.syncReminderDismissed) return
-  return REMINDERS[runtime.reminder]
+  return !!watchedSession() || !!currentProgress() || !!watchStatus().error
 }
 
 /**
@@ -214,7 +193,6 @@ async function statusView(host: Host): Promise<StatusState> {
     ...feed,
     // A staged automatic session records before its watch starts, while the band shows its connection step.
     recording: !!sessions.get(session ?? activation.session)?.binding?.snapshot,
-    reminder: activeReminder(),
     // Within the grace after a drop, the band carries on as if the watch were live.
     connection: watch.connection,
     reconnecting: watch.reconnecting,

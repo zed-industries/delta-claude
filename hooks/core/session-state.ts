@@ -3,7 +3,6 @@
  * now, the join and share in flight, checkout pauses, and loading and saving bindings one at a time.
  */
 import type { EventName, HookFor, MatchedHook, Timer } from 'claude-code'
-import type { SyncReminder } from '../band/band'
 import { type Execution, restoreBinding } from './binding'
 import type { Entry } from '../subagents/children'
 import type { Update } from '../recording/content'
@@ -231,10 +230,6 @@ export type SessionState = {
   handoffClaim?: Promise<void>
   /** The session is moving into its subthread of the managed checkout it started in; prompts wait. */
   enteringSubthread?: true
-  /** What the band reminds an interactive session Delta does not sync, decided when the session starts. */
-  reminder?: SyncReminder
-  /** The startup-only sync reminder stays hidden after a turn or an in-process session switch. */
-  syncReminderDismissed?: true
   /**
    * The hand-off's opening line, turned into a one-word turn that is left out of the thread:
    * entering until its turn starts, then that turn's ID.
@@ -456,8 +451,6 @@ export function resetRuntime(runtime: SessionState) {
   runtime.uploadRefreshAttempts = 0
   runtime.currentTurnId = undefined
   runtime.promptEntering = false
-  runtime.reminder = undefined
-  runtime.syncReminderDismissed = undefined
 }
 
 /** Forget an ended session's state, unless rows not yet saved or a running outbox cleanup still need it. */

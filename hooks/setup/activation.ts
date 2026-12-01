@@ -3,7 +3,7 @@
  * to a new session, the setup offer, automatic recording from the repository's policy, and pruning.
  */
 import { AccessRequiredError, requireAuthentication } from '../cli/auth'
-import { clearProgress, finishProgress, setProgress, type SyncReminder } from '../band/band'
+import { clearProgress, finishProgress, setProgress } from '../band/band'
 import { childKey } from '../subagents/children'
 import {
   collectAcknowledgedOutbox, drain, endDeliveryFailures, recordsOffline, recoverExecution, scheduleOutboxCleanup,
@@ -289,8 +289,6 @@ async function decideStart(host: Host, session: string): Promise<boolean> {
   }
   sessionStarts.set(session, source)
   startedSession = session
-  // Clearing or switching conversations is not another launch of Claude.
-  if (after) stateFor(session).syncReminderDismissed = true
   if (after === 'join') return false
   // A join, running or done, as a hand-off's is by now, decides what its session records.
   if (newSessionFor(session) && !requests.join && !sessions.get(session)?.binding?.joined) beginCaptureDecision(session)
@@ -601,10 +599,8 @@ export async function startSession(host: Host, session: string, loadedMidSession
   }
   // A session that ended while it started is offered nothing.
   if (activation.session !== session) return
-  // Headless sessions get no reminder and are never offered setup; only an interactive surface shows them.
+  // Only an interactive surface offers setup.
   if (!hasInteractiveSurface(await sessionSurfaces(host))) return
-  stateFor(session).reminder = syncReminder(policy)
-  host.ui.invalidate()
   try {
     await offerOnboarding(env, claudeInteraction(host), onboardingStore(host), {
       root, configured: policy.configured, newToPlugin: newSession || loadedMidSession,
@@ -613,17 +609,6 @@ export async function startSession(host: Host, session: string, loadedMidSession
   } finally {
     openOnboarding.delete(session)
   }
-  // A setup the offer opened may have saved a setting; the band follows it.
-  await refreshReminder(host, session)
-}
-
-/** Re-read the checkout's setting after a setup, so the band's reminder follows what was saved. */
-export async function refreshReminder(host: Host, session: string) {
-  try {
-    const root = await checkoutRoot(host)
-    stateFor(session).reminder = syncReminder(readProjectPolicy(await setupEnv(host).readFile(policyPath(root))).policy)
-  } catch { /* outside a checkout or unreadable: the band keeps what it had */ }
-  host.ui.invalidate()
 }
 
 /** The onboarding marker each session's still-open setup offer holds, cleared if the session ends first. */
@@ -634,17 +619,6 @@ function onboardingStore(host: Host): OnboardingStore {
     get: (key) => host.store.get(key),
     set: (key, value) => host.store.set(key, value).then(() => undefined),
   }
-}
-
-/**
- * The band's reminder for a session while Delta does not sync it: a checkout with a setting points to
- * /delta-share. A syncing session's band says `Syncing` instead, so an automatic checkout's sessions
- * show this only when they are not syncing, as a session started before the setting was saved, or one
- * Delta could not start. A checkout never set up shows nothing: setup is offered once per repository
- * when a session starts, not nudged on the band all session.
- */
-function syncReminder(policy: ProjectPolicy): SyncReminder | undefined {
-  return policy.configured ? 'manual' : undefined
 }
 
 /** Auto-activations already running in this process, so a repeated startup hook cannot create twice. */
