@@ -5,6 +5,7 @@ import {
   turnComplete, turnStart, typedDelta, userText,
 } from '../testing/fake-thread-commands'
 import { cliFixture } from '../testing/cli-fixtures'
+import { childKey } from './children'
 
 tier('user')
 
@@ -38,6 +39,24 @@ describe('subagents', () => {
     expect(records[1]!.update?._meta?.delta?.sender).toEqual({ external_id: fake.session })
     expect(JSON.stringify(fake.records())).not.toContain('Parser looks fine')
     fake.expectClean()
+  })
+
+  test("a subagent's turn that ends without its saved state reports that and still ends", async ($, on) => {
+    const fake = await sharedSession($, on)
+    await mainTurn($, 'main')
+    const agentId = await spawn($)
+    await $.session.append(childPrompt(agentId))
+    await $.turn.start({ ...turnStart('child-turn', 'Inspect the parser'), agentId } as never)
+    await fake.settle()
+    // The child's state file, and the store entry an earlier version of the plugin kept it in.
+    for (const path of [...fake.files.keys()]) if (path.includes(`/${fake.session}/children/`)) fake.files.delete(path)
+    fake.store.delete(childKey(fake.session, agentId))
+    await $.turn.complete({ ...turnComplete('child-turn'), agentId } as never)
+    await fake.settle()
+
+    // The turn had ended by then, so the hook reports the failure itself rather than failing.
+    expect(fake.debugLogs).toContainEqual(
+      `Delta could not record the subagent ${agentId}: Error: the recorded subagent ${agentId} lost its saved state`)
   })
 
   test('child captures retain their timestamps until the thread exists, without holding up tools', async ($, on) => {

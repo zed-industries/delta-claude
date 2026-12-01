@@ -856,16 +856,18 @@ async function runLocal(host: Host, worktree: string, argv: string[]) {
 export async function completeChildTurn(host: Host, e: HookEvent<'turn.complete'>, agentId: string, next: HookNext<'turn.complete'>, prose?: string) {
   const result = await next(e)
   const child = await childFor(host, agentId)
-  if (child) {
-    // A run found going when recording started attaches its own checkout now, read from its hook.
-    const cwd = await host.session.cwd()
-    const sequence = (await loadChild(host, child)).execution?.sequence
-    await childStep(host, child, () => endChildTurn(host, child, e.turnId, stopReasonOf(e), cwd))
-    if (sequence !== undefined && prose) void recordThreadSummary(host, child.session, sequence, prose, agentId)
-    await finishChildRun(host, child)
-    await releaseThreadMountWhenIdle(host, child)
-    await reportClaudeRun(host, child)
-  }
+  if (!child) return result
+  // The turn has ended once `next` answered, so nothing after it fails the hook: a step that fails is
+  // reported, and the steps after it still run.
+  const settle = (step: () => Promise<void>) => step().catch((error) => reportChild(host, child, error))
+  // A run found going when recording started attaches its own checkout now, read from its hook.
+  const cwd = await host.session.cwd().catch(() => undefined)
+  const sequence = (await loadChild(host, child).catch(() => undefined))?.execution?.sequence
+  await childStep(host, child, () => endChildTurn(host, child, e.turnId, stopReasonOf(e), cwd))
+  if (sequence !== undefined && prose) void recordThreadSummary(host, child.session, sequence, prose, agentId)
+  await settle(() => finishChildRun(host, child))
+  await settle(() => releaseThreadMountWhenIdle(host, child))
+  await settle(() => reportClaudeRun(host, child))
   return result
 }
 
