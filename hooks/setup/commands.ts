@@ -4,6 +4,9 @@
 import { activate, noticeSession, sessionBegun } from './activation'
 import { setProgress, showUpdateProgress } from '../band/band'
 import { type CommandForm, orgCommand, threadStatus } from '../cli/delta-cli'
+import {
+  CLAIM_UNVERIFIED_NOTICE, claimRefused, claimUnverified, holdsClaim, recordedElsewhereNotice, recorderElsewhere, retryClaim,
+} from '../core/claims'
 import { chooseDeltaAction, type MenuStart } from './delta-menu'
 import { InstallationUpdates, type UpdateHost } from '../cli/install-update'
 import { claudeInteraction, offerToStopWaiting, setupEnv } from './interaction'
@@ -39,7 +42,13 @@ async function setupCommand(host: Host): Promise<string> {
  */
 async function activateForCommand(host: Host, session: string) {
   await sessionBegun(session)
-  if (session !== activation.session || !stateFor(session).binding) await activate(host, session)
+  if (session !== activation.session || !stateFor(session).binding || claimRefused(session)) {
+    await activate(host, session)
+  } else {
+    retryClaim(session)
+  }
+  // A share or a join starts a recording, so the session is claimed before anything is created for it.
+  await holdsClaim(host, session)
 }
 
 /** Every `/delta` action, for a surface that can't show the menu and for an action it doesn't know. */
@@ -150,6 +159,14 @@ export async function runDeltaCommand(
   const session = await host.session.id()
   try {
     await activateForCommand(host, session)
+    const recorder = recorderElsewhere(session)
+    if (recorder) {
+      // The other process is sharing or joining it, whatever was saved when this session opened.
+      stateFor(session).recordedElsewhere = true
+      host.ui.invalidate()
+      return { text: recordedElsewhereNotice(recorder) }
+    }
+    if (claimUnverified(session)) return { text: CLAIM_UNVERIFIED_NOTICE }
     // Sharing and joining report through the band and ask through dialogs, which only these surfaces have.
     const surfaces = await sessionSurfaces(host)
     if (!hasInteractiveSurface(surfaces))

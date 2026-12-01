@@ -1,18 +1,25 @@
 /**
- * Each Claude session's state in this process and its binding in the store: which session is recorded
- * now, the join and share in flight, checkout pauses, and loading and saving bindings one at a time.
+ * Each Claude session's state in this process and its binding in its folder of saved state: which
+ * session is recorded now, the join and share in flight, checkout pauses, and loading and saving
+ * bindings one at a time.
  */
 import type { EventName, HookFor, MatchedHook, Timer } from 'claude-code'
-import { type Execution, restoreBinding } from './binding'
-import type { Entry } from '../subagents/children'
+import { type Execution, restoreBinding, withAcknowledged } from './binding'
+import { isJsonObject } from './json'
+import {
+  CLAIM_UNVERIFIED_NOTICE, claimHeld, claimRefused, holdsClaim, recordedElsewhereNotice, recorderElsewhere, releaseClaim,
+} from './claims'
 import type { Update } from '../recording/content'
-import type { CleanupPlan } from '../recording/delivery'
 import type { Handoff } from '../sharing/handoff'
 import type { JoinPlan, JoinRequest } from '../sharing/join'
 import { DrawnRows } from '../watch/row-delivery'
 import type { ShareRequest } from '../sharing/share'
 import type { ShareAudience } from '../sharing/share-audience'
+import { loadStateFile, type SavedState, saveStateFile } from './state-file'
+import type { SavedLedger } from '../watch/ledger'
+import type { ShownRows } from '../watch/shown-rows'
 import { errorText } from './text'
+import { claudeConfigDir } from './transcript'
 import { DeltaSendError, type ThreadMount, type ThreadUpload } from '../cli/thread-commands'
 import { ToolRecords } from '../recording/tool-records'
 import type { Host } from './host'
@@ -95,7 +102,8 @@ export type Binding = {
   snapshot: boolean
   captureFailure?: string
   next: number
-  pending: Entry[]
+  /** The last sequence Delta acknowledged; the records after it, before `next`, wait in the outbox. */
+  acknowledged: number
   execution?: Execution
   lastTurnSequence?: number
   /** The last session title recorded for the thread, so each change is recorded once. */
@@ -148,7 +156,6 @@ export function producerOf(binding: { session: string; producer?: string }): str
   return binding.producer ?? binding.session
 }
 
-const encoder = new TextEncoder()
 /**
  * The session this process records: `session` is the one activation last made current, `epoch`
  * counts activations and session ends so work begun under an earlier one can tell it is stale, and
@@ -186,6 +193,8 @@ export type SessionState = {
   binding?: Binding
   /** The first prompt of an unbound session looked again for a conversation it continues. */
   continuationRechecked?: true
+  /** The recording sessions this one may continue, read once for every look; see `continuedFrom`. */
+  recordingsInReach?: Promise<string[]>
   forkRechecked?: true
   captureFailure?: string
   /** Why checkout sharing is paused; each reason is lifted only by its own recovery. */
@@ -203,7 +212,8 @@ export type SessionState = {
   tools: ToolRecords
   cleanupTask?: Promise<void>
   cleanupError?: string
-  cleanupPlan?: CleanupPlan
+  /** The outbox folder and the sequence the next removal of delivered records goes through. */
+  cleanupPlan?: { folder: string; acknowledged: number }
   cleanedThrough?: number
   nativeTurns: Map<string, number>
   aborting: Set<string>
@@ -230,6 +240,21 @@ export type SessionState = {
   handoffClaim?: Promise<void>
   /** The session is moving into its subthread of the managed checkout it started in; prompts wait. */
   enteringSubthread?: true
+  /** The session's ledger for the thread it records into, opened once for everything here that reads or saves it. */
+  ledger?: { thread: string; opening: Promise<SavedLedger> }
+  /** What each row the plugin added to the session's transcript draws. */
+  shownRows?: ShownRows
+  /** Another Claude process was found recording this session's thread; the band says so while it does. */
+  recordedElsewhere?: true
+  /**
+   * Where the conversation stood when this process first could not confirm its claim on the session,
+   * so that what is said until it can is added to the thread then.
+   */
+  unrecordedSince?: { reply?: string; empty: boolean; turns: number }
+  /** The automatic recording a new session would have started, had its claim been confirmed. */
+  automaticAfterClaim?: { root: string; upload: AutoUpload; turns: number }
+  claimRetry?: Timer
+  claimRetries?: number
   /**
    * The hand-off's opening line, turned into a one-word turn that is left out of the thread:
    * entering until its turn starts, then that turn's ID.
@@ -356,23 +381,191 @@ export function forgetTranscriptPath(session: string) {
   transcriptPaths.delete(session)
 }
 
+/**
+ * The folder holding `session`'s saved state, under the plugin's folder that every Claude process on
+ * the machine shares. Undefined when Claude's configuration folder cannot be found.
+ */
+export async function sessionFolder(host: Host, session: string): Promise<string | undefined> {
+  const root = await sessionsRoot(host)
+  return root ? `${root}/${session}` : undefined
+}
+
+/** The folder of every session's saved state, once found: a process's environment does not change. */
+let sessionsFolder: string | undefined
+
+/** The folder holding each session's folder. Undefined when Claude's configuration folder cannot be found. */
+export async function sessionsRoot(host: Host): Promise<string | undefined> {
+  if (!sessionsFolder) {
+    const config = await claudeConfigDir(host)
+    if (config) sessionsFolder = `${config}/delta-plugin/sessions`
+  }
+  return sessionsFolder
+}
+
+/** The save running or waiting for each state file, by its path. */
+const stateSaves = new Map<string, Promise<void>>()
+
+/**
+ * Save `value` as the state file at `path`, after any save of that file this process began earlier:
+ * two saves of one file that overlap would share the file each is first written to.
+ */
+export function saveState(host: Host, path: string, value: unknown): Promise<void> {
+  return afterSaves(path, () => saveStateFile(host, path, value))
+}
+
+function afterSaves<Result>(path: string, run: () => Promise<Result>): Promise<Result> {
+  const running = (stateSaves.get(path) ?? Promise.resolve()).then(run)
+  // What the next save waits behind: this one having finished, whether or not it failed. Its own
+  // caller hears of a failure from `running`.
+  const settled = running.then(() => {}, () => {})
+  stateSaves.set(path, settled)
+  // Nothing is kept for a file once its last save has finished.
+  void settled.then(() => {
+    if (stateSaves.get(path) === settled) stateSaves.delete(path)
+  })
+  return running
+}
+
+/**
+ * Save `value` as the state file at `path` unless a whole value is saved there already, and report
+ * whether the file now holds one. `value` is what an earlier version of the plugin kept in the
+ * store: anything saved since is newer than it, and it replaces a file that is damaged.
+ */
+export function adoptState(host: Host, path: string, value: unknown): Promise<boolean> {
+  return afterSaves(path, async () => {
+    const saved = await loadStateFile(host, path)
+    if (saved.kind === 'value') return true
+    await saveStateFile(host, path, value)
+    const written = await loadStateFile(host, path)
+    return written.kind === 'value' && JSON.stringify(written.value) === JSON.stringify(value)
+  })
+}
+
+/**
+ * The state file at `path`, or what an earlier version of the plugin left under `storeKey` where the
+ * file holds no whole value.
+ */
+export async function loadStateOrStored(
+  host: Host, path: string | undefined, storeKey: string,
+): Promise<SavedState | { kind: 'stored'; value: unknown }> {
+  const saved: SavedState = path ? await loadStateFile(host, path) : { kind: 'empty' }
+  if (saved.kind === 'value') return saved
+
+  const stored = await host.store.get(storeKey)
+  if (stored !== undefined && stored !== null) return { kind: 'stored', value: stored }
+
+  // A key is deleted once its file holds its value, which may have happened since the file was read.
+  return path ? loadStateFile(host, path) : saved
+}
+
+/**
+ * Save the binding of a session this process records. A session another Claude process records is
+ * refused: two writers of one binding would hand out the same sequences.
+ */
 export async function save(host: Host, value: Binding, isCurrent = () => true) {
+  if (!await holdsClaim(host, value.session)) {
+    const recorder = recorderElsewhere(value.session)
+    throw new Error(recorder ? recordedElsewhereNotice(recorder) : CLAIM_UNVERIFIED_NOTICE)
+  }
   // A recording session keeps its transcript's latest path, so a continuation can find the record
   // Claude Code appends there.
   const transcript = transcriptPathOf(value.session)
   if (transcript && value.thread && value.transcript !== transcript) value = { ...value, transcript }
-  await host.store.set(key(value.session), value)
+  await writeBinding(host, value)
   // A session already ended and pruned must not be recreated by a late write.
   const state = sessions.get(value.session)
   if (state && isCurrent()) state.binding = value
 }
 
+async function writeBinding(host: Host, value: Binding) {
+  const folder = await sessionFolder(host, value.session)
+  if (!folder) throw new Error('Cannot locate Claude configuration; set CLAUDE_CONFIG_DIR.')
+  await saveState(host, `${folder}/binding`, value)
+}
+
 /**
- * The binding saved under `storeKey`, as this plugin wrote it. Only this plugin writes binding keys,
- * so the value is taken to have a binding's shape; `restoreBinding` checks the fields delivery needs.
+ * Tell the process recording `parent` that its conversation continues in `session`, which records it
+ * from now on. That process may still be saving its binding, so the mark is a file of its own beside
+ * the binding, which every read of the binding takes in. A binding an earlier version of the plugin
+ * left in the store is marked there, where that version reads it.
  */
-export async function storedBinding(host: Host, storeKey: string): Promise<Binding | undefined> {
-  return await host.store.get(storeKey) as Binding | undefined
+export async function markContinued(host: Host, parent: Binding, session: string) {
+  const folder = await sessionFolder(host, parent.session)
+  if (folder && (await loadStateFile(host, `${folder}/binding`)).kind === 'value')
+    await host.fs.write(`${folder}/continued-in`, `${session}\n`)
+  else {
+    // Marked as that version saved it, which is the shape it reads.
+    const stored = await host.store.get(key(parent.session))
+    if (isJsonObject(stored)) await host.store.set(key(parent.session), { ...stored, continuedIn: session })
+  }
+}
+
+/** The session a `markContinued` named for the conversation saved in `folder`, once written whole. */
+async function continuationMark(host: Host, folder: string): Promise<string | undefined> {
+  let text: string
+  try { text = await host.fs.read(`${folder}/continued-in`) }
+  catch { return }
+  return text.endsWith('\n') && text.trim() ? text.trim() : undefined
+}
+
+/**
+ * A session's saved binding: `damaged` when its file is not one this saved, and undefined when it was
+ * never saved. A session an earlier version of the plugin saved has its binding in the store until
+ * its first save here.
+ */
+async function savedBinding(host: Host, session: string): Promise<Binding | 'damaged' | undefined> {
+  const folder = await sessionFolder(host, session)
+  const saved = await loadStateOrStored(host, folder && `${folder}/binding`, key(session))
+  // Only this plugin writes its store, so the value is taken to have a binding's shape. A key still
+  // there stands in for a damaged file as well as for one never written.
+  if (saved.kind === 'stored') return withAcknowledged(saved.value as Binding)
+  if (saved.kind === 'damaged') return 'damaged'
+  if (saved.kind === 'empty') return
+  // A binding that `clearBinding` removed.
+  if (saved.value === null) return
+  // Only this plugin writes binding files, so the value is taken to have a binding's shape;
+  // `restoreBinding` checks the fields delivery needs.
+  const binding = withAcknowledged(saved.value as Binding)
+  const continuedIn = binding.continuedIn ?? await continuationMark(host, `${folder}`)
+  return continuedIn ? { ...binding, continuedIn } : binding
+}
+
+/** The binding saved for `session`, as this plugin wrote it, whoever holds its claim. */
+export async function storedBinding(host: Host, session: string): Promise<Binding | undefined> {
+  const saved = await savedBinding(host, session)
+  return saved === 'damaged' ? undefined : saved
+}
+
+/** Whether `session` has saved state none of which can be read, as after a power cut mid-save. */
+export async function bindingDamaged(host: Host, session: string): Promise<boolean> {
+  return await savedBinding(host, session) === 'damaged'
+}
+
+/**
+ * Every session with a saved binding: those with a folder of their own, and those an earlier version
+ * of the plugin left in the store.
+ */
+export async function savedSessions(host: Host): Promise<string[]> {
+  const keys = await listStoreKeys(host)
+  const root = await sessionsRoot(host)
+  let folders: string[] = []
+  if (root) {
+    try { folders = (await host.fs.list(root)).flatMap((entry) => entry.kind === 'dir' ? [entry.name] : []) }
+    catch { /* no session has saved state yet */ }
+  }
+  return [...new Set([...folders, ...keys.flatMap((storeKey) => storeKey.startsWith('session:') ? [storeKey.slice('session:'.length)] : [])])]
+}
+
+/**
+ * Make `session` unbound again, as if it had never been recorded. Its state file is saved as holding
+ * nothing, not removed: with no file, a binding an earlier version left in the store would be read
+ * in its place if the process stopped before that key was deleted.
+ */
+export async function clearBinding(host: Host, session: string) {
+  const folder = await sessionFolder(host, session)
+  if (folder) await saveState(host, `${folder}/binding`, null)
+  // Only a session an earlier version saved has a key, and a store write is only made for one.
+  if (await host.store.get(key(session)) !== undefined) await host.store.delete(key(session))
 }
 
 export async function listStoreKeys(host: Host): Promise<string[]> {
@@ -380,15 +573,37 @@ export async function listStoreKeys(host: Host): Promise<string[]> {
   catch (error) { throw new Error(`Couldn't list saved session state: ${errorText(error)}`, { cause: error }) }
 }
 
+/**
+ * The binding of a session this process records. A session another Claude process records reads as
+ * unbound here, so nothing in this process records, delivers or shares it.
+ */
 export async function load(host: Host, session: string): Promise<Binding> {
-  const previous = await storedBinding(host, key(session))
-  if (!previous || previous.session !== session) return { session, snapshot: false, next: 1, pending: [] }
+  let previous = await storedBinding(host, session)
+  if (!previous || previous.session !== session) return unbound(session)
+
+  if (!claimHeld(session)) {
+    if (!await holdsClaim(host, session)) return unbound(session)
+
+    // The process that recorded the session until now may have saved since the binding was read.
+    previous = await storedBinding(host, session)
+    if (!previous || previous.session !== session) return unbound(session)
+  }
+
   return restoreBinding(previous)
 }
 
-export async function digest(input: string): Promise<string> {
-  const bytes = await crypto.subtle.digest('SHA-256', encoder.encode(input))
-  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('')
+/**
+ * A session's saved binding whoever holds its claim. Only for the session a conversation moved here
+ * from: Claude Code's own record names this session as its continuation.
+ */
+export async function loadUnclaimed(host: Host, session: string): Promise<Binding> {
+  const previous = await storedBinding(host, session)
+  if (!previous || previous.session !== session) return unbound(session)
+  return restoreBinding(previous)
+}
+
+function unbound(session: string): Binding {
+  return { session, snapshot: false, next: 1, acknowledged: 0 }
 }
 
 /** The directory a binding's records are checked against, or undefined while setup is incomplete. */
@@ -446,6 +661,14 @@ export function resetRuntime(runtime: SessionState) {
   runtime.heldRows = undefined
   runtime.retryTimer?.cancel()
   runtime.retryTimer = undefined
+  // Another process may record the session and add to both before it resumes here.
+  runtime.ledger = undefined
+  runtime.shownRows = undefined
+  runtime.claimRetry?.cancel()
+  runtime.claimRetry = undefined
+  runtime.claimRetries = undefined
+  runtime.unrecordedSince = undefined
+  runtime.automaticAfterClaim = undefined
   runtime.uploadRefresh?.cancel()
   runtime.uploadRefresh = undefined
   runtime.uploadRefreshAttempts = 0
@@ -464,9 +687,17 @@ export function forgetRuntime(session: string, runtime: SessionState) {
  * can be pruned, since an unmarked one may be live in another Claude process.
  */
 export async function markEnded(host: Host, session: string) {
+  // The process that records the session marks its end; for any other, the session is still live.
+  if (claimRefused(session)) return
   try {
-    const stored = await storedBinding(host, key(session))
+    const stored = await storedBinding(host, session)
     if (stored?.session === session && stored.endedAt === undefined)
-      await host.store.set(key(session), { ...stored, endedAt: await host.clock.now() })
+      await writeBinding(host, { ...stored, endedAt: await host.clock.now() })
   } catch { /* a session that cannot record its end is simply never pruned */ }
+}
+
+/** Let another Claude process record a session that ended here. */
+export async function releaseSession(host: Host, session: string) {
+  // A claim that can't be removed now is removed once this process is gone.
+  try { await releaseClaim(host, session) } catch {}
 }

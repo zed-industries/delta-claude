@@ -1,5 +1,5 @@
 import { describe, expect, test, tier } from 'claude-code/testing'
-import { acknowledgedOutboxFiles, acknowledgedPrefix, outboxRemoval, pendingRecordTurn } from './outbox'
+import { acknowledgedOutboxFiles, acknowledgedPrefix, pendingRecordTurn } from './outbox'
 import { cliFixture } from '../testing/cli-fixtures'
 
 tier('user')
@@ -50,34 +50,21 @@ describe('outbox', () => {
     ]) expect(() => pendingRecordTurn(bad, 1)).toThrow()
   })
 
-  test('deletes only known record filenames below the durable pending frontier', () => {
+  test('deletes only known record filenames through the last acknowledged sequence', () => {
     const entries = ['1-0.json', '1-1.json', '2-0.json', '3-0.json', 'notes.json', '../1-0.json', '0-0.json']
       .map((name) => ({ name, kind: 'file', isLink: false }))
     entries.push({ name: '1-2.json', kind: 'other', isLink: true })
     entries.push({ name: '1-3.json', kind: 'directory', isLink: false })
-    expect(acknowledgedOutboxFiles('/outbox/session', 3,
-      [{ sequence: 2, files: ['/outbox/session/2-0.json'] }], entries))
+    expect(acknowledgedOutboxFiles('/outbox/session', 1, entries))
       .toEqual(['/outbox/session/1-0.json', '/outbox/session/1-1.json'])
-    expect(acknowledgedOutboxFiles('/outbox/session', 3, [], entries))
+    expect(acknowledgedOutboxFiles('/outbox/session', 2, entries))
       .toEqual(['/outbox/session/1-0.json', '/outbox/session/1-1.json', '/outbox/session/2-0.json'])
-    expect(acknowledgedOutboxFiles('/outbox/session', 1, [], entries)).toEqual([])
+    expect(acknowledgedOutboxFiles('/outbox/session', 0, entries)).toEqual([])
   })
 
-  test('corrupt frontiers fail closed and referenced paths are never collected', () => {
+  test('a corrupt acknowledged sequence fails closed', () => {
     const entries = [{ name: '1-0.json', kind: 'file', isLink: false }]
-    for (const next of [0, NaN, 1.5])
-      expect(() => acknowledgedOutboxFiles('/outbox/session', next, [], entries)).toThrow()
-    expect(() => acknowledgedOutboxFiles('/outbox/session', 3, [{ sequence: 3, files: [] }], entries)).toThrow()
-    expect(acknowledgedOutboxFiles('/outbox/session', 3,
-      [{ sequence: 2, files: ['/outbox/session/1-0.json'] }], entries)).toEqual([])
-  })
-
-  test('platform removal passes paths as data, never shell source', () => {
-    const files = ['/outbox/a b/1-0.json', '/outbox/"$(echo nope)"/2-0.json']
-    expect(outboxRemoval(files, false)).toEqual({ argv: ['rm', '-f', '--', ...files] })
-    const windows = outboxRemoval(files, true)
-    expect(windows.argv[0]).toBe('powershell.exe')
-    expect(windows.argv.join(' ')).not.toContain(files[1]!)
-    expect(JSON.parse(windows.stdin!)).toEqual(files)
+    for (const acknowledged of [-1, NaN, 1.5])
+      expect(() => acknowledgedOutboxFiles('/outbox/session', acknowledged, entries)).toThrow()
   })
 })

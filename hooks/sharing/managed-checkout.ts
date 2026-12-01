@@ -265,7 +265,7 @@ function pauseHint(binding: Binding): string {
 export function withoutUnsentRecords(binding: Binding): Binding {
   if (binding.thread) return binding
   const { stopped: _stopped, ...rest } = binding
-  return { ...rest, snapshot: false, next: 1, pending: [] }
+  return { ...rest, snapshot: false, next: 1, acknowledged: 0 }
 }
 
 /**

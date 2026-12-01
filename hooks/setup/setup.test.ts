@@ -328,6 +328,16 @@ describe('onboarding', () => {
     expect(second.asks).toEqual([])
   })
 
+  test('a marker the store refuses to save still lets the offer be made, and comes again', async () => {
+    const { store, backend } = memoryStore()
+    const refusing = { ...backend, set: async () => { throw new Error('store unavailable') } }
+    const h = harness({ answers: ['Not now'] })
+    expect(await offerOnboarding(h.env, h.interaction, refusing, newSession())).toBe('offered')
+    expect(store.size).toBe(0)
+    const again = harness({ answers: ['Not now'] })
+    expect(await offerOnboarding(again.env, again.interaction, backend, newSession())).toBe('offered')
+  })
+
   test('never offers in a configured, joined, joining, or resumed repository', async () => {
     const { backend } = memoryStore()
     for (const flags of [{ configured: true }, { newToPlugin: false }, { joined: true }, { joining: true }]) {

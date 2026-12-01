@@ -32,6 +32,9 @@ export type Host = {
   fs: Pick<EngineInterface['fs'], 'exists' | 'list' | 'stat'> & {
     read(path: string): Promise<string>
     write(path: string, text: string): Promise<void>
+    /** These two came with Claude Code 2.1.333. Before it a call throws; `core/files.ts` is their only caller. */
+    remove(path: string): Promise<void>
+    rename(from: string, to: string): Promise<void>
   }
   http: Pick<EngineInterface['http'], 'fetch'>
   model: Pick<EngineInterface['model'], 'complete'>
@@ -39,6 +42,8 @@ export type Host = {
   process: Pick<EngineInterface['process'], 'run' | 'spawn'>
   prompt: Pick<EngineInterface['prompt'], 'submit'>
   session: Pick<EngineInterface['session'], 'append' | 'cwd' | 'id' | 'root' | 'surfaces' | 'turns' | 'version'> & {
+    /** Where the session's transcript is. Absent from Claude Code 2.1.303, where a call throws. */
+    info(): Promise<{ transcriptPath: string }>
     /** The main conversation's rows. */
     messages(): Promise<SessionMessage[]>
     /** The main conversation as API messages. */
@@ -48,9 +53,15 @@ export type Host = {
     /** A subagent's conversation as API messages. */
     agentApiMessages(agentId: string): Promise<SessionMessagesApiResult>
   }
-  store: Pick<EngineInterface['store'], 'keys'> & {
+  settings: {
+    /** How many days Claude Code keeps a session's transcript after its last activity; undefined when unset. */
+    cleanupPeriodDays(): Promise<unknown>
+  }
+  // Spelled out: later versions of Claude Code add conditional forms of these, which nothing here uses.
+  store: {
     delete(key: string): Promise<void>
     get(key: string): Promise<unknown>
+    keys(): Promise<string[]>
     set(key: string, value: unknown): Promise<void>
   }
   tool: {

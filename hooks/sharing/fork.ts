@@ -10,7 +10,7 @@ import { DeltaCommandError, FORK_CONTRACT_VERSION } from '../cli/thread-commands
 import { isJsonObject } from '../core/json'
 import { samePath } from '../core/paths'
 import {
-  type Binding, type ExportEnd, key, listStoreKeys, load, producerOf, save, serial, storedBinding, transcriptPathOf,
+  type Binding, type ExportEnd, load, producerOf, save, savedSessions, serial, storedBinding, transcriptPathOf,
 } from '../core/session-state'
 import type { Host } from '../core/host'
 import { expectedTranscript } from '../core/transcript'
@@ -220,9 +220,9 @@ async function forkCheckout(host: Host, parent: Binding): Promise<string | undef
 
 /** Whether a session other than `session` records in a way a fork of it could be adopted. */
 async function anyForkParent(host: Host, session: string): Promise<boolean> {
-  for (const storeKey of await listStoreKeys(host)) {
-    if (!storeKey.startsWith('session:') || storeKey === key(session)) continue
-    const binding = await storedBinding(host, storeKey)
+  for (const other of await savedSessions(host)) {
+    if (other === session) continue
+    const binding = await storedBinding(host, other)
     if (binding && canParentFork(binding)) return true
   }
   return false
@@ -255,7 +255,7 @@ async function recordedForkOf(host: Host, session: string): Promise<RecordedFork
     }
   } catch { return }
   if (!origin) return
-  const parent = await storedBinding(host, key(origin.parent))
+  const parent = await storedBinding(host, origin.parent)
   if (!parent || !canParentFork(parent)) return
   // An older Delta cannot fork a thread at a recorded point, so the fork goes unrecorded.
   try { if (await requireContract(host, session) < FORK_CONTRACT_VERSION) return }

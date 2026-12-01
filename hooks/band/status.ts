@@ -18,6 +18,8 @@ export type StatusState = {
   connection: 'stopped' | 'connecting' | 'live' | 'retrying'
   /** This session's conversation and checkout are being captured for Delta, uploaded or still queued. */
   recording?: boolean
+  /** Why this process does not sync the session: what the band says instead, and a dim hint of why. */
+  notSyncing?: { text: string; hint: string }
   /** A dropped watch that outlasted its grace; within it the band is told the watch is live. */
   reconnecting?: boolean
   turn: TurnStatus
@@ -350,6 +352,8 @@ export function renderBand(state: StatusState, layout: { columns: number; termin
       : layout.terminal && failure && layout.rows === 1 ? [{ text: ' · Error' }]
       : layout.terminal && !failure && state.reconnecting ? [{ text: ' · Offline' }]
       : state.recording && !failure ? [{ text: ' · ', dim: true }, { text: 'Syncing' }]
+      : state.recording ? []
+      : state.notSyncing ? [{ text: ' · ', dim: true }, { text: state.notSyncing.text }, { text: `  ${state.notSyncing.hint}`, dim: true }]
       : []]
   const detail = failure ? [{ text: failure, color: 'red' }]
     : state.retryReason ? [{ text: `Retrying: ${state.retryReason}`, color: 'yellow' }] : undefined

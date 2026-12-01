@@ -11,6 +11,7 @@ import { drawPluginUpdateNotice } from './plugin-update'
 import {
   activation, type Binding, type HookEvent, type HookNext, report, requests, sessions,
 } from '../core/session-state'
+import { claimUnverified, recorderElsewhere, recorderPlace } from '../core/claims'
 import type { Host } from '../core/host'
 import {
   copyText, personColor, personKey, renderBand, SPINNER_FRAMES, type StatusSegment, statusSpinnerRunning, TERMINAL_INSET,
@@ -149,7 +150,20 @@ export function clearProgress(host: Host) {
 
 /** Whether the band has a Delta status to draw: a watch, an operation, or an error. */
 function statusShown(): boolean {
-  return !!watchedSession() || !!currentProgress() || !!watchStatus().error
+  return !!watchedSession() || !!currentProgress() || !!watchStatus().error || !!notSyncing()
+}
+
+/**
+ * Why this process does not sync the active session, while the band has nothing else to say: another
+ * Claude process records it, or this one has not yet confirmed that none does.
+ */
+function notSyncing(): StatusState['notSyncing'] {
+  if (currentProgress()) return
+  const runtime = sessions.get(activation.session)
+  const recorder = runtime?.recordedElsewhere ? recorderElsewhere(activation.session) : undefined
+  if (recorder) return { text: 'Not syncing', hint: recorderPlace(recorder) }
+  if (runtime?.claimRetries !== undefined && claimUnverified(activation.session))
+    return { text: 'Not syncing yet', hint: 'checking that no other Claude process records this session' }
 }
 
 /**
@@ -193,6 +207,7 @@ async function statusView(host: Host): Promise<StatusState> {
     ...feed,
     // A staged automatic session records before its watch starts, while the band shows its connection step.
     recording: !!sessions.get(session ?? activation.session)?.binding?.snapshot,
+    notSyncing: notSyncing(),
     // Within the grace after a drop, the band carries on as if the watch were live.
     connection: watch.connection,
     reconnecting: watch.reconnecting,

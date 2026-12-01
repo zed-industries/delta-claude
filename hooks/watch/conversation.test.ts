@@ -2,11 +2,12 @@ import { describe, expect, test, tier } from 'claude-code/testing'
 import {
   addRows, commentAction, commentDisplay, commentFingerprint, commentKey, commentQuote, conversationText,
   conversationWebLink, createdSubthread, DISPLAY_LIMIT, earlierItemsNotice, isDrawnItem, isMessageItem, itemAuthor, itemDisplay,
-  INHERITED, itemFingerprint, itemMarkdown, type Ledger, LEDGER_SAVE_INTERVAL, MARKDOWN_LIMIT, middleTruncate, OMITTED,
+  INHERITED, itemFingerprint, itemMarkdown, LEDGER_SAVE_INTERVAL, MARKDOWN_LIMIT, middleTruncate, OMITTED,
   omittedItemsRow, type PendingRow, personParagraphs, type QuotedLine, RemoteView, removedItemRow, renderComment,
   renderItem, type RowSink, SNAPSHOT_TAIL, THOUGHT,
 } from './conversation'
 import type { WatchComment, WatchCommentTarget, WatchItem } from '../cli/thread-commands'
+import { MemoryLedger } from '../testing/memory-ledger'
 
 tier('user')
 
@@ -240,7 +241,7 @@ describe('conversation', () => {
 
 describe('remote view', () => {
   test('removal knowledge is bounded, survives reconnects, and clears on reappearance', () => {
-    const view = new RemoteView('thread', { thread: 'thread', items: {} })
+    const view = new RemoteView('thread', new MemoryLedger('thread'))
     expect(view.wasRemoved('unknown')).toBe(false)
     for (let index = 0; index < 4097; index++) view.remove(`removed-${index}`)
     expect(view.wasRemoved('removed-0')).toBe(false)
@@ -254,7 +255,7 @@ describe('remote view', () => {
   })
 
   test('a snapshot yields one quiet row per completed item and skips open and unknown items', async () => {
-    const view = new RemoteView('thread', { thread: 'thread', items: {} })
+    const view = new RemoteView('thread', new MemoryLedger('thread'))
     view.upsert(item('Question', { id: 'a' }))
     view.upsert(item('Still typing', { id: 'b', kind: 'agent_message', open: true }))
     view.upsert(item('mystery', { id: 'c', kind: 'unknown' }))
@@ -266,7 +267,7 @@ describe('remote view', () => {
     expect(offered[0]?.text).toContain('Question')
     // A thought is drawn for the person alone, with nothing for Claude.
     expect(offered[1]).toEqual({ id: 'd', text: '', commandItem: 'd', quiet: true, personOnly: true })
-    expect(view.ledger.items.d).toBe(THOUGHT)
+    expect(ledgerOf(view).record().d).toBe(THOUGHT)
   })
 
   test("a fork's inherited history is not shown again to a session that already holds its parent's", async () => {
@@ -280,17 +281,17 @@ describe('remote view', () => {
       view.upsert(item('Asked in the fork', { id: 'c', after_id: 'fork' }))
       view.endSnapshot()
     }
-    const forked = new RemoteView('child', { thread: 'child', items: {} }, undefined, 'parent')
+    const forked = new RemoteView('child', new MemoryLedger('child'), undefined, 'parent')
     snapshot(forked)
     expect((await rows(forked)).map(({ id }) => id)).toEqual(['c'])
-    expect(forked.ledger.items).toMatchObject({ a: INHERITED, b: INHERITED, fork: INHERITED })
+    expect(ledgerOf(forked).record()).toMatchObject({ a: INHERITED, b: INHERITED, fork: INHERITED })
     // An inherited item edited later is in Claude's own transcript, so it gets no correction either.
     forked.upsert(item('Edited inherited question', { id: 'a' }))
     expect(await rows(forked)).toEqual([])
 
     // A session that joins the fork, or one that held another thread, has none of it yet.
     for (const inheritsFrom of [undefined, 'unrelated']) {
-      const joined = new RemoteView('child', { thread: 'child', items: {} }, undefined, inheritsFrom)
+      const joined = new RemoteView('child', new MemoryLedger('child'), undefined, inheritsFrom)
       snapshot(joined)
       expect((await rows(joined)).map(({ id }) => id)).toEqual(['a', 'b', 'fork', 'c'])
     }
@@ -308,7 +309,7 @@ describe('remote view', () => {
     expect(await rows(view)).toEqual([])
     view.remove('t')
     expect(await rows(view)).toEqual([])
-    expect(view.ledger.items).toEqual({})
+    expect(ledgerOf(view).record()).toEqual({})
   })
 
   test('a live item gets no row while open, then one command row when complete', async () => {
@@ -336,7 +337,7 @@ describe('remote view', () => {
     expectModelRows(await texts(view), ['q'], ['Use port 9090'])
     view.remove('q')
     expectModelRows(await texts(view), ['q'])
-    expect(view.ledger.items).toEqual({})
+    expect(ledgerOf(view).record()).toEqual({})
     view.upsert(item('draft', { id: 'open', open: true }))
     view.remove('open')
     expect(await rows(view)).toEqual([])
@@ -347,7 +348,7 @@ describe('remote view', () => {
     for (const [id, text] of [['a', 'Keep me'], ['b', 'Change me'], ['c', 'Remove me']]) view.upsert(item(text!, { id }))
     await rows(view)
     // A restart rebuilds the view from the saved ledger.
-    const restarted = new RemoteView('thread', JSON.parse(JSON.stringify(view.ledger)) as Ledger)
+    const restarted = new RemoteView('thread', new MemoryLedger('thread', ledgerOf(view).record()))
     for (const target of [view, restarted]) {
       target.reset()
       target.upsert(item('Keep me', { id: 'a' }))
@@ -480,7 +481,7 @@ describe('comments', () => {
     expect(offered.map((row) => row.id)).toEqual([commentKey('c1'), commentKey('c2')])
     expect(offered.map((row) => row.commandItem)).toEqual([commentKey('c1'), commentKey('c2')])
     expect(offered[1]?.text).toContain('<file>src/main.rs</file>')
-    expect(Object.keys(view.ledger.items)).toEqual([commentKey('c1'), commentKey('c2')])
+    expect(Object.keys(ledgerOf(view).record())).toEqual([commentKey('c1'), commentKey('c2')])
   })
 
   test('a shown comment that changes or is withdrawn gets a correction; one never shown gets nothing', async () => {
@@ -496,13 +497,13 @@ describe('comments', () => {
     view.removeComment('c1')
     expect(view.wasRemoved(commentKey('c1'))).toBe(true)
     expect((await texts(view))).toEqual(['[Delta] An earlier comment (comment c1) from Ada was withdrawn from the shared thread; disregard it.'])
-    expect(view.ledger.items).toEqual({})
+    expect(ledgerOf(view).record()).toEqual({})
     view.removeComment('never-shown')
     expect(await rows(view)).toEqual([])
   })
 
   test('a snapshot draws only its newest comments after one notice, and a restart repeats none', async () => {
-    const view = new RemoteView('thread', { thread: 'thread', items: {} })
+    const view = new RemoteView('thread', new MemoryLedger('thread'))
     view.upsert(item('Look at these.', { id: 'm' }))
     for (let index = 0; index < SNAPSHOT_TAIL + 2; index++)
       view.upsertComment(comment(`Comment ${index}`, { id: `c${index}`, chain: `c${index}` }))
@@ -515,7 +516,7 @@ describe('comments', () => {
       .toEqual([earlierItemsNotice(3, 'thread')])
 
     // A restart's snapshot adds nothing again, and withdraws what went away meanwhile.
-    const restarted = new RemoteView('thread', JSON.parse(JSON.stringify(view.ledger)) as Ledger)
+    const restarted = new RemoteView('thread', new MemoryLedger('thread', ledgerOf(view).record()))
     restarted.reset()
     restarted.upsert(item('Look at these.', { id: 'm' }))
     for (let index = 1; index < SNAPSHOT_TAIL + 2; index++)
@@ -527,7 +528,7 @@ describe('comments', () => {
 
 describe('adding rows', () => {
   test('added rows are recorded, saved and drawn, and the snapshot count is not announced', async () => {
-    const view = new RemoteView('thread', { thread: 'thread', items: {} })
+    const view = new RemoteView('thread', new MemoryLedger('thread'))
     view.upsert(item('first', { id: 'a' }))
     view.upsert(item('second', { id: 'b' }))
     view.endSnapshot()
@@ -535,19 +536,19 @@ describe('adding rows', () => {
     await addRows(view, sink)
     expectModelRows(sink.appended, ['a', 'b'], ['first', 'second'])
     expect(sink.drawn).toEqual(['a', 'b'])
-    expect(Object.keys(sink.saved.at(-1)!.items)).toEqual(['a', 'b'])
+    expect(Object.keys(ledgerOf(view).saved.at(-1)!)).toEqual(['a', 'b'])
     // How many earlier items Claude received is status: it goes to the debug log, not the transcript.
     expect(sink.announced).toEqual([])
     view.upsert(item('', { id: 'c', kind: 'tool_call', content: { name: 'Read', status: 'completed', rawInput: { file_path: 'a.ts' } } }))
     await addRows(view, sink)
     expect(sink.drawn).toEqual(['a', 'b', 'c'])
     expect(sink.announced).toEqual([])
-    expect(Object.keys(sink.saved.at(-1)!.items)).toEqual(['a', 'b', 'c'])
+    expect(Object.keys(ledgerOf(view).saved.at(-1)!)).toEqual(['a', 'b', 'c'])
     expect(sink.failures).toEqual([])
   })
 
   test('a long snapshot reaches Claude whole, but only its newest items are drawn, after a notice', async () => {
-    const view = new RemoteView('thread', { thread: 'thread', items: {} })
+    const view = new RemoteView('thread', new MemoryLedger('thread'))
     const count = SNAPSHOT_TAIL + 7
     const early = item('early reasoning', { id: 'early', kind: 'agent_thought' })
     const thought = item('reasoning', { id: 'thought', kind: 'agent_thought' })
@@ -566,14 +567,14 @@ describe('adding rows', () => {
     expect(sink.drawn).toEqual([...ids.slice(-(SNAPSHOT_TAIL - 1)), 'thought'])
     expect(sink.announced).toEqual([earlierItemsNotice(count - (SNAPSHOT_TAIL - 1), 'thread')])
     expect(sink.announced[0]).toContain('delta thread show thread')
-    expect([view.ledger.items.early, view.ledger.items.thought]).toEqual([THOUGHT, THOUGHT])
+    expect([ledgerOf(view).record().early, ledgerOf(view).record().thought]).toEqual([THOUGHT, THOUGHT])
     // Live items are drawn as ever, and a reconnect snapshot draws nothing Claude already has.
     view.upsert(item('live', { id: 'live' }))
     await addRows(view, sink)
     expect(sink.drawn.at(-1)).toBe('live')
     view.reset()
     view.upsert(early)
-    for (const id of [...ids, 'live']) view.upsert(view.ledger.items[id] ? item(id === 'live' ? 'live' : `item ${id.slice(1)}`, { id }) : item(id, { id }))
+    for (const id of [...ids, 'live']) view.upsert(ledgerOf(view).record()[id] ? item(id === 'live' ? 'live' : `item ${id.slice(1)}`, { id }) : item(id, { id }))
     view.upsert(thought)
     view.endSnapshot()
     const drawn = sink.drawn.length
@@ -583,7 +584,7 @@ describe('adding rows', () => {
   })
 
   test('a short snapshot is drawn whole, with no notice', async () => {
-    const view = new RemoteView('thread', { thread: 'thread', items: {} })
+    const view = new RemoteView('thread', new MemoryLedger('thread'))
     for (let index = 0; index < SNAPSHOT_TAIL; index++) view.upsert(item(`item ${index}`, { id: `i${index}` }))
     view.endSnapshot()
     const sink = fakeSink()
@@ -595,7 +596,7 @@ describe('adding rows', () => {
   test('a snapshot past the budget gives Claude its newest rows, after one row standing in for the rest', async () => {
     const text = 'x'.repeat(100)
     const size = renderItem(item(text, { id: 'i0' }), 'thread')!.length
-    const view = new RemoteView('thread', { thread: 'thread', items: {} }, size * 3)
+    const view = new RemoteView('thread', new MemoryLedger('thread'), size * 3)
     const ids = Array.from({ length: 10 }, (_, index) => `i${index}`)
     for (const id of ids) view.upsert(item(text, { id }))
     view.endSnapshot()
@@ -606,15 +607,15 @@ describe('adding rows', () => {
     expectModelRows(sink.appended.slice(1), ids.slice(7))
     expect(sink.drawn).toEqual(ids.slice(7))
     expect(sink.announced).toEqual([earlierItemsNotice(7, 'thread', 7)])
-    expect(sink.saved.at(-1)!.items).toMatchObject(Object.fromEntries(ids.slice(0, 7).map((id) => [id, OMITTED])))
-    expect(Object.keys(sink.saved.at(-1)!.items)).toEqual(ids)
+    expect(ledgerOf(view).saved.at(-1)!).toMatchObject(Object.fromEntries(ids.slice(0, 7).map((id) => [id, OMITTED])))
+    expect(Object.keys(ledgerOf(view).saved.at(-1)!)).toEqual(ids)
 
     // Claude never read an omitted item, so its edit or removal corrects nothing.
     view.upsert(item('changed', { id: 'i0' }))
     view.remove('i1')
     await addRows(view, sink)
     expect(sink.appended).toHaveLength(4)
-    expect(view.ledger.items.i1).toBeUndefined()
+    expect(ledgerOf(view).record().i1).toBeUndefined()
     // A reconnect repeats neither the rows nor the stand-in.
     view.reset()
     for (const id of ids.filter((id) => id !== 'i1')) view.upsert(item(id === 'i0' ? 'changed' : text, { id }))
@@ -625,14 +626,14 @@ describe('adding rows', () => {
   })
 
   test('the newest row always reaches Claude, and a refused stand-in leaves the rest for the next snapshot', async () => {
-    const view = new RemoteView('thread', { thread: 'thread', items: {} }, 1)
+    const view = new RemoteView('thread', new MemoryLedger('thread'), 1)
     for (const id of ['a', 'b']) view.upsert(item(id, { id }))
     view.endSnapshot()
     const refusing = fakeSink()
     refusing.append = async (row) => row.omits ? { deny: 'policy' } : (refusing.appended.push(row.text), {})
     await addRows(view, refusing)
     expectModelRows(refusing.appended, ['b'])
-    expect(view.ledger.items.a).toBeUndefined()
+    expect(ledgerOf(view).record().a).toBeUndefined()
     view.reset()
     for (const id of ['a', 'b']) view.upsert(item(id, { id }))
     view.endSnapshot()
@@ -640,7 +641,7 @@ describe('adding rows', () => {
     const sink = fakeSink()
     await addRows(view, sink)
     expectModelRows(sink.appended, ['a'])
-    expect(view.ledger.items.a).not.toBe(OMITTED)
+    expect(ledgerOf(view).record().a).not.toBe(OMITTED)
   })
 
   test("the person's notice says how many undrawn items are not in Claude's context either", () => {
@@ -654,7 +655,7 @@ describe('adding rows', () => {
     for (let index = 0; index < 45; index++) view.upsert(item(`item ${index}`, { id: `i${index}` }))
     const sink = fakeSink()
     await addRows(view, sink)
-    expect(sink.saved.map((ledger) => Object.keys(ledger.items).length)).toEqual([LEDGER_SAVE_INTERVAL, 2 * LEDGER_SAVE_INTERVAL, 45])
+    expect(ledgerOf(view).saved.map((items) => Object.keys(items).length)).toEqual([LEDGER_SAVE_INTERVAL, 2 * LEDGER_SAVE_INTERVAL, 45])
 
     const stopping = live()
     for (const id of ['x', 'y', 'z']) stopping.upsert(item(id, { id }))
@@ -667,7 +668,7 @@ describe('adding rows', () => {
     }
     await addRows(stopping, stopped)
     expect(stopped.appended).toHaveLength(1)
-    expect(stopped.saved.map((ledger) => Object.keys(ledger.items))).toEqual([['x']])
+    expect(ledgerOf(stopping).saved.map((items) => Object.keys(items))).toEqual([['x']])
     // A message row is the person-visible drawing, so a stopped watch announces nothing more.
     expect(stopped.announced).toEqual([])
   })
@@ -692,20 +693,24 @@ describe('adding rows', () => {
     await addRows(blocked, refusing)
     expect(refusing.failures).toHaveLength(1)
     expect(refusing.failures[0]).toContain('policy')
-    expect(refusing.saved).toEqual([])
-    expect(blocked.ledger.items).toEqual({})
+    expect(ledgerOf(blocked).saved).toEqual([])
+    expect(ledgerOf(blocked).record()).toEqual({})
   })
 })
 
+/** The ledger a test's view was given. */
+function ledgerOf(view: RemoteView): MemoryLedger {
+  return view.ledger as MemoryLedger
+}
+
 function fakeSink(overrides: Partial<RowSink> = {}) {
   const sink = {
-    appended: [] as string[], drawn: [] as string[], saved: [] as Ledger[], announced: [] as string[], failures: [] as string[],
+    appended: [] as string[], drawn: [] as string[], announced: [] as string[], failures: [] as string[],
     async append(row: PendingRow) {
       if (!row.personOnly) sink.appended.push(row.text)
       if (row.commandItem !== undefined) sink.drawn.push(row.commandItem)
       return {} as { deny?: string }
     },
-    async save(ledger: Ledger) { sink.saved.push(structuredClone(ledger)) },
     held: () => false,
     current: () => true,
     announce(text: string) { sink.announced.push(text) },
@@ -718,7 +723,7 @@ function fakeSink(overrides: Partial<RowSink> = {}) {
 
 /** A view whose first snapshot is complete. */
 function live(): RemoteView {
-  const view = new RemoteView('thread', { thread: 'thread', items: {} })
+  const view = new RemoteView('thread', new MemoryLedger('thread'))
   view.endSnapshot()
   return view
 }

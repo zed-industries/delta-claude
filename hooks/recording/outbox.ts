@@ -79,39 +79,17 @@ export function pendingRecordTurn(line: string, sequence: number): number | unde
   return turnSequence
 }
 
-/** The durable pending prefix is the authority for which record files can be removed. */
+/** The record files in `directory` that can be removed: those of sequences through `acknowledged`. */
 export function acknowledgedOutboxFiles(
   directory: string,
-  next: number,
-  pending: readonly { sequence: number; files: readonly string[] }[],
+  acknowledged: number,
   entries: readonly { name: string; kind: string; isLink: boolean }[],
 ): string[] {
-  if (!Number.isSafeInteger(next) || next < 1) throw new Error('Invalid outbox sequence frontier')
-  let frontier = next
-  const protectedFiles = new Set<string>()
-  for (const entry of pending) {
-    if (!Number.isSafeInteger(entry.sequence) || entry.sequence < 1 || entry.sequence >= next)
-      throw new Error('Invalid pending outbox sequence')
-    frontier = Math.min(frontier, entry.sequence)
-    for (const file of entry.files) protectedFiles.add(file)
-  }
+  if (!Number.isSafeInteger(acknowledged) || acknowledged < 0) throw new Error('Invalid acknowledged outbox sequence')
   return entries.flatMap((entry) => {
     const match = /^([1-9][0-9]*)-(0|[1-9][0-9]*)\.json$/.exec(entry.name)
     if (!match || entry.kind !== 'file' || entry.isLink) return []
     const sequence = Number(match[1])
-    const path = `${directory}/${entry.name}`
-    return Number.isSafeInteger(sequence) && sequence < frontier && !protectedFiles.has(path) ? [path] : []
+    return Number.isSafeInteger(sequence) && sequence <= acknowledged ? [`${directory}/${entry.name}`] : []
   })
-}
-
-/** Delete only explicit files; neither platform follows a shell-expanded path or recurses. */
-export function outboxRemoval(files: readonly string[], windows: boolean): { argv: string[]; stdin?: string } {
-  if (!files.length) throw new Error('No acknowledged files selected')
-  if (!windows) return { argv: ['rm', '-f', '--', ...files] }
-  return {
-    argv: ['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-      '[Console]::InputEncoding = [Text.Encoding]::UTF8; $ErrorActionPreference = "Stop"; ' +
-      '$paths = ConvertFrom-Json ([Console]::In.ReadToEnd()); foreach ($path in $paths) { [IO.File]::Delete($path) }'],
-    stdin: JSON.stringify(files),
-  }
 }

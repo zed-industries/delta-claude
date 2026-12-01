@@ -1,12 +1,16 @@
 import type { UiCopyResult } from 'claude-code'
 import { describe, expect, test as kitTest, tier } from 'claude-code/testing'
 import { cliFixture } from './testing/cli-fixtures'
+import { claimKey } from './core/claims'
 import { claudeVersionWarning } from './core/compatibility'
 import { transcriptCandidate } from './core/transcript'
-import { TITLE_POLL_DELAYS_MS } from './setup/activation'
+import { LOST_STATE_NOTICE, TITLE_POLL_DELAYS_MS } from './setup/activation'
+import { DELETE_GAP_MS } from './setup/store-migration'
+import { OUTBOX_CLEANUP_BATCH } from './recording/delivery'
 import { TITLE_WINDOW_BYTES } from './recording/title'
 import { TAIL_BYTES } from './sharing/transcript-rows'
 import { addRows, itemFingerprint, type PendingRow, RemoteView } from './watch/conversation'
+import { MemoryLedger } from './testing/memory-ledger'
 import {
   abovePrompt, ADA, bash, CHECKOUT, commandOutput, CONFIG, drawBandText, drawReady, expectNoSetupCommands,
   expectOfferedItems, expectStagedRecords, fakeThreads, LIVE, localCommandCaveat, PENDING, policy, POLICY, prompt,
@@ -53,7 +57,7 @@ describe('startup and commands', () => {
       expect((await run(command!, args!)).text).toContain('This thread is private')
       expect(fake.server.shared).toBe(false)
       expect(fake.server.registered).toBe(true)
-      expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ visibility: 'private' })
+      expect(fake.binding()).toMatchObject({ visibility: 'private' })
     }
     expect(fake.records()).toEqual(records)
     expect(fake.commandRuns).toEqual([])
@@ -533,12 +537,12 @@ describe('sharing', () => {
     fake.commandFault = { operation: 'unshare', code: 'remote_refused', message: 'only the owner can change visibility' }
     expect((await $.command.run(typedDelta('unshare'))).text).toContain('remote_refused')
     expect(fake.server.shared).toBe(true)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ visibility: 'organization' })
+    expect(fake.binding()).toMatchObject({ visibility: 'organization' })
     fake.commandFault = undefined
     fake.failStoreSet = true
     expect((await $.command.run(typedDelta('unshare'))).text).toContain('thread is private on Delta, but its local sharing status could not be saved')
     expect(fake.server.shared).toBe(false)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ visibility: 'organization' })
+    expect(fake.binding()).toMatchObject({ visibility: 'organization' })
     fake.failStoreSet = false
     expect((await $.command.run(typedDelta('unshare'))).text).toContain('This thread is private')
     await $.prompt.submit(prompt('working'))
@@ -560,7 +564,7 @@ describe('sharing', () => {
     await fake.advance(0)
     expect(fake.operations().slice(before)).not.toContain('share')
     expect(fake.server.shared).toBe(false)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ visibility: 'private' })
+    expect(fake.binding()).toMatchObject({ visibility: 'private' })
     fake.expectClean()
   })
 
@@ -569,11 +573,11 @@ describe('sharing', () => {
     fake.cliMissing = true
     const binding = { session: fake.session, thread: fake.threadId, checkout: CHECKOUT,
       snapshot: true, next: 1, pending: [] }
-    fake.store.set(`session:${fake.session}`, binding)
+    fake.setBinding(fake.session, binding)
     await $.session.start(sessionStart)
     await fake.settle()
     expect(fake.cliSetups).toEqual(['discover'])
-    expect(fake.store.get(`session:${fake.session}`)).toEqual(binding)
+    expect(fake.binding()).toEqual(binding)
     expect(fake.operations()).toEqual([])
     expect(fake.logs.join('\n')).toContain('Run /delta-share or /delta-join')
   })
@@ -652,7 +656,7 @@ describe('sharing', () => {
     expect(fake.server.mount).toMatchObject({ thread: fake.threadId, directory: CHECKOUT })
     expect(fake.server.shared).toBe(true)
     expect(fake.live()?.ready).toBe(true)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({
+    expect(fake.binding()).toMatchObject({
       thread: fake.threadId, checkout: CHECKOUT, checkoutReference: fake.server.mount!.reference,
       url, snapshot: true, next: 4, pending: [],
     })
@@ -709,7 +713,7 @@ describe('sharing', () => {
     // Naming the team in the share's question reads the organization list; nothing else runs.
     expect(fake.delta().filter((argv) => argv[2] !== 'org')).toEqual([])
     expect(fake.watches).toEqual([])
-    expect(fake.store.get(`session:${fake.session}`)).toBeUndefined()
+    expect(fake.binding()).toBeUndefined()
     expect(fake.server.thread).toBeUndefined()
     expect(fake.server.mount).toBeUndefined()
     expect(fake.server.shared).toBe(false)
@@ -717,7 +721,7 @@ describe('sharing', () => {
     fake.failStoreSet = false
     expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
     expect(fake.records()).toMatchObject([{ sequence: 1, update: { content: [{ text: 'initial' }] } }])
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toEqual([])
+    expect((fake.binding() as any).pending).toEqual([])
     fake.expectClean()
   })
 
@@ -739,7 +743,7 @@ describe('sharing', () => {
     await $.session.start(sessionStart)
     fake.commandFault = { operation, message: `${operation} unavailable` }
     expect(await fake.share($)).toContain(`${operation} unavailable`)
-    const manifest = fake.store.get(`session:${fake.session}`) as any
+    const manifest = fake.binding() as any
     expect(manifest.snapshot).toBe(true)
     expect(manifest.next).toBe(3)
     expectStagedRecords(fake, [1, 2])
@@ -760,7 +764,7 @@ describe('sharing', () => {
     await $.session.start(sessionStart)
     await fake.settle()
     expectNoSetupCommands(fake, commands)
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toEqual(staged)
+    expect((fake.binding() as any).pending).toEqual(staged)
     expect(fake.server.shared).toBe(false)
     expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
     expect(fake.exports).toBe(1)
@@ -778,7 +782,7 @@ describe('sharing', () => {
     if (failure === 'response') fake.commandFault = { operation, message: 'setup receipt lost', after: true, exitCode }
     else fake.failStoreSet = () => operation === 'attach' ? !!fake.server.mount : fake.server.shared
     expect(await fake.share($)).toContain(failure === 'response' ? 'setup receipt lost' : 'failed')
-    const manifest = fake.store.get(`session:${fake.session}`) as any
+    const manifest = fake.binding() as any
     expect(manifest.thread).toBe(fake.threadId)
     expect(manifest.checkout).toBe(operation === 'attach' ? undefined : CHECKOUT)
     expect(manifest.url).toBeUndefined()
@@ -798,12 +802,12 @@ describe('sharing', () => {
     expect(fake.server.shared).toBe(operation === 'share')
     expect(fake.server.mount).toEqual(mount)
     if (operation === 'attach') {
-      expect((fake.store.get(`session:${fake.session}`) as any).checkout).toBeUndefined()
+      expect((fake.binding() as any).checkout).toBeUndefined()
       expect(fake.records()).toEqual([])
     }
     expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
     expect(fake.server.mount).toEqual(mount)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({
+    expect(fake.binding()).toMatchObject({
       thread: fake.threadId, checkout: CHECKOUT, pending: [],
     })
     expect(fake.server.shared).toBe(true)
@@ -817,7 +821,7 @@ describe('sharing', () => {
     await $.session.start(sessionStart)
     fake.attachmentPatch = patch
     expect(await fake.share($)).toContain('Invalid worktree membership receipt')
-    const manifest = fake.store.get(`session:${fake.session}`) as any
+    const manifest = fake.binding() as any
     expect(manifest.thread).toBe(fake.threadId)
     expect(manifest.checkout).toBeUndefined()
     expectStagedRecords(fake, [1])
@@ -829,7 +833,7 @@ describe('sharing', () => {
     fake.attachmentPatch = undefined
     expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
     expect(fake.server.mount).toMatchObject({ thread: fake.threadId, directory: CHECKOUT })
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ checkout: CHECKOUT, pending: [] })
+    expect(fake.binding()).toMatchObject({ checkout: CHECKOUT, pending: [] })
     expect(fake.exports).toBe(1)
     expect(fake.records()).toHaveLength(1)
     fake.expectClean()
@@ -842,7 +846,7 @@ describe('sharing', () => {
     else fake.commandFault = { operation: 'create', message: 'lost response', after: true }
     expect(await fake.share($)).toContain('failed')
     expect(fake.server.thread).toBe(fake.threadId)
-    expect((fake.store.get(`session:${fake.session}`) as any).thread).toBeUndefined()
+    expect((fake.binding() as any).thread).toBeUndefined()
     expect(fake.server.mount).toBeUndefined()
     expect(fake.server.shared).toBe(false)
     expect(fake.operations().some((operation) => ['attach', 'share', 'append'].includes(operation!))).toBe(false)
@@ -850,14 +854,14 @@ describe('sharing', () => {
     fake.failStoreSet = false
     const commands = fake.operations().length
     await $.session.end(sessionEnd(fake.session))
-    if (failure === 'local binding') fake.store.delete(`session:${fake.session}`)
+    if (failure === 'local binding') fake.deleteBinding(fake.session)
     await $.session.start(sessionStart)
     await fake.settle()
     expectNoSetupCommands(fake, commands)
     expect(fake.server.thread).toBe(fake.threadId)
     expect(fake.server.shared).toBe(false)
     expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ thread: fake.threadId, pending: [] })
+    expect(fake.binding()).toMatchObject({ thread: fake.threadId, pending: [] })
     expect(fake.server.mount).toMatchObject({ thread: fake.threadId, directory: CHECKOUT })
     expect(fake.exports).toBe(failure === 'local binding' ? 2 : 1)
     expect(fake.records()).toHaveLength(1)
@@ -870,7 +874,7 @@ describe('sharing', () => {
       await $.session.start(sessionStart)
       fake.publicationPatch = patch
       expect(await fake.share($)).toContain('Invalid publication receipt')
-      const binding = fake.store.get(`session:${fake.session}`) as any
+      const binding = fake.binding() as any
       expect(binding).toMatchObject({ thread: fake.threadId, checkout: CHECKOUT, snapshot: true, next: 2 })
       expect(binding.url).toBeUndefined()
       expectStagedRecords(fake, [1])
@@ -880,7 +884,7 @@ describe('sharing', () => {
       fake.publicationPatch = undefined
       expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
       expect(fake.server.mount).toEqual(mount)
-      expect(fake.store.get(`session:${fake.session}`)).toMatchObject({
+      expect(fake.binding()).toMatchObject({
         thread: fake.threadId, url: `https://delta.dev/join/${fake.shareId}`, pending: [],
       })
       expect(fake.records()).toMatchObject([{ sequence: 1, update: { content: [{ text: 'one' }] } }])
@@ -897,16 +901,16 @@ describe('sharing', () => {
     const mount = { ...fake.server.mount }
     const commands = fake.operations().length
     // Lose the actual local identity and receipts, not merely change the remote frontier.
-    fake.store.delete(`session:${fake.session}`)
+    fake.deleteBinding(fake.session)
     fake.messages = [userText('one'), userText('two'), userText('regenerated suffix must not be imported')]
     await $.session.start(sessionStart)
     expect(await fake.share($)).toMatch(/Restore.*producer state|start a new Claude session/i)
     expect(fake.operations().slice(commands).some((operation) => ['attach', 'share', 'append'].includes(operation!))).toBe(false)
-    expect((fake.store.get(`session:${fake.session}`) as any).thread).toBeUndefined()
+    expect((fake.binding() as any).thread).toBeUndefined()
     expect(fake.server.records).toEqual(ledger)
     expect(fake.server.mount).toEqual(mount)
     expect(fake.server.shared).toBe(true)
-    const staged = structuredClone((fake.store.get(`session:${fake.session}`) as any).pending)
+    const staged = structuredClone((fake.binding() as any).pending)
     expect((await $.prompt.submit(prompt('unsafe after reset'))).drop).toBeDefined()
     // The newly saved immutable plan still is not evidence of the lost identity.
     expect(await fake.share($)).toMatch(/Restore.*producer state|start a new Claude session/i)
@@ -915,7 +919,7 @@ describe('sharing', () => {
     expect(fake.server.records).toEqual(ledger)
     expect(fake.server.mount).toEqual(mount)
     expect(fake.server.shared).toBe(true)
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toEqual(staged)
+    expect((fake.binding() as any).pending).toEqual(staged)
     fake.expectClean()
   })
 
@@ -946,7 +950,7 @@ describe('sharing', () => {
     expect(fake.server.shared).toBe(state !== 'unshared')
     expect(fake.server.checkout).toBe(state === 'unshared' ? 'attached' : state)
     expect(fake.records().map((record) => record.sequence)).toEqual(state === 'attached' ? [1, 2] : [1])
-    expect((fake.store.get(`session:${fake.session}`) as any).pending.map((entry: any) => entry.sequence))
+    expect((fake.binding() as any).pending.map((entry: any) => entry.sequence))
       .toEqual(state === 'attached' ? [] : [2])
     fake.messages = [userText('changed export must not be imported')]
     expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
@@ -955,7 +959,7 @@ describe('sharing', () => {
     expect(fake.server.shared).toBe(true)
     expect(fake.records().map((record) => record.sequence)).toEqual([1, 2])
     expect(fake.records()[1]?.update).toMatchObject({ toolCallId: 'after-resume' })
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toEqual([])
+    expect((fake.binding() as any).pending).toEqual([])
     expect(fake.exports).toBe(1)
     fake.expectClean()
   })
@@ -981,7 +985,7 @@ describe('sharing', () => {
     await fake.settleUntil(() => fake.records().length === 2)
     expect(fake.activeCheckouts.size).toBe(1)
     expect(fake.records()[1]?.update).toMatchObject({ toolCallId: 'while-restoring' })
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toEqual([])
+    expect((fake.binding() as any).pending).toEqual([])
     fake.expectClean()
   })
 
@@ -1034,7 +1038,7 @@ describe('sharing', () => {
     await fake.share($)
     await fake.settle()
     expect(fake.activeCheckouts.size).toBe(1)
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toEqual([])
+    expect((fake.binding() as any).pending).toEqual([])
     expect(fake.records().map((record) => record.update)).toEqual(expect.arrayContaining([
       expect.objectContaining({ toolCallId: 'after-refusal-0' }), expect.objectContaining({ toolCallId: 'after-refusal-1' }),
     ]))
@@ -1092,7 +1096,7 @@ describe('sharing', () => {
       await fake.settle()
       expect(fake.records()).toHaveLength(1)
       expectNoSetupCommands(fake, commands)
-      expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ thread: fake.threadId })
+      expect(fake.binding()).toMatchObject({ thread: fake.threadId })
       fake.expectClean()
     })
 
@@ -1101,10 +1105,10 @@ describe('sharing', () => {
       await $.session.start(sessionStart)
       await fake.share($)
       await $.session.end(sessionEnd(fake.session))
-      const saved = structuredClone(fake.store.get(`session:${fake.session}`) as any)
+      const saved = structuredClone(fake.binding() as any)
       // A resume clears the end marker, so it is not part of the preserved binding.
       delete saved.endedAt
-      fake.store.set(`session:${fake.session}`, saved)
+      fake.setBinding(fake.session, saved)
       const other = { reference: 'different#t=0', checkouts: [{ directory: CHECKOUT, state: 'attached' }] }
       fake.statusPatch = { worktrees: { status: 'available', items: [other] } }
       const commands = fake.operations().length
@@ -1116,14 +1120,164 @@ describe('sharing', () => {
         `Syncing paused: Delta now tracks ${CHECKOUT} as a different worktree than the one this session attached. Run /delta-share to attach the current one. Claude keeps working.`,
       ])
       expect(fake.logs.some((log) => log.includes('Connection interrupted'))).toBe(false)
-      expect(fake.store.get(`session:${fake.session}`)).toEqual(saved)
+      expect(fake.binding()).toEqual(saved)
       expect(fake.records()).toHaveLength(1)
       expectNoSetupCommands(fake, commands)
       fake.attachmentPatch = { reference: other.reference }
       await fake.share($)
-      expect(fake.store.get(`session:${fake.session}`)).toEqual(saved)
+      expect(fake.binding()).toEqual(saved)
       fake.expectClean()
     })
+})
+
+describe('saved session state', () => {
+  test("a binding an earlier version kept in the store is moved to the session's files when it resumes", async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    await $.session.end(sessionEnd(fake.session))
+    const earlier = fake.binding()
+    fake.setBinding(fake.session, earlier)
+    const file = `${CONFIG}/delta-plugin/sessions/${fake.session}/binding`
+    expect(fake.files.has(file)).toBe(false)
+    await $.session.start(sessionStart)
+    await fake.settle()
+    expect((await $.prompt.submit(prompt('after the update'))).drop).toBeUndefined()
+    await fake.settle()
+    expect(fake.files.has(file)).toBe(true)
+    // Resuming drops the end marker, which is the session's first save here.
+    expect(earlier.endedAt).toBeDefined()
+    expect(fake.binding()).toEqual({ ...earlier, endedAt: undefined })
+    // Its key is deleted once the files hold it, which frees the store for other writes.
+    expect(fake.store.has(`session:${fake.session}`)).toBe(false)
+    await $.session.end(sessionEnd(fake.session))
+    fake.expectClean()
+  })
+
+  test("a session whose files are all damaged resumes from the key an earlier version left", async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    await $.session.end(sessionEnd(fake.session))
+    const earlier = fake.binding()
+    fake.setBinding(fake.session, earlier)
+    const file = `${CONFIG}/delta-plugin/sessions/${fake.session}/binding`
+    fake.files.set(`${CONFIG}/delta-plugin/sessions/${fake.session}/binding`, 'cut sh')
+    await $.session.start(sessionStart)
+    await fake.settle()
+    expect(fake.logs).not.toContain(LOST_STATE_NOTICE)
+    expect((await $.prompt.submit(prompt('after the cut'))).drop).toBeUndefined()
+    await fake.settle()
+    expect(fake.binding()).toEqual({ ...earlier, endedAt: undefined })
+    expect(fake.files.get(file)).not.toBe('cut sh')
+    expect(fake.store.has(`session:${fake.session}`)).toBe(false)
+    await $.session.end(sessionEnd(fake.session))
+    fake.expectClean()
+  })
+
+  test('a session whose saved state is all damaged resumes unrecorded and says so', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    await $.session.end(sessionEnd(fake.session))
+    fake.files.set(`${CONFIG}/delta-plugin/sessions/${fake.session}/binding`, 'cut sh')
+    const sent = fake.records().length
+    const commands = fake.operations().length
+    await $.session.start(sessionStart)
+    await fake.settle()
+    expect(fake.logs).toContain(LOST_STATE_NOTICE)
+    expect((await $.prompt.submit(prompt('typed after the power cut'))).drop).toBeUndefined()
+    await fake.settle()
+    expect(fake.records().length).toBe(sent)
+    expect(fake.operations().length).toBe(commands)
+    await $.session.end(sessionEnd(fake.session))
+  })
+  test('a record is delivered without the chunks an interrupted staging left under its sequence', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    await fake.settle()
+    const sequence = fake.binding().next
+    // A longer record was being staged as this sequence when Claude was killed, before its binding was saved.
+    fake.files.set(`${CONFIG}/delta-plugin/outbox/${fake.session}/${sequence}-1.json`, 'the rest of a longer record"}\n')
+    expect((await $.prompt.submit(prompt('after the crash'))).drop).toBeUndefined()
+    await $.turn.start(turnStart('after-crash'))
+    await fake.settle()
+    expect(fake.binding().pending).toEqual([])
+    expect(JSON.parse(fake.server.records.get(sequence)!.line)).toMatchObject({ sequence })
+    fake.expectClean()
+    await $.session.end(sessionEnd(fake.session))
+  })
+})
+
+describe('session claims', () => {
+  test('a session another Claude process records is left alone here, and is recorded here once that process is gone', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    const own = claimKey(fake.session, fake.processes[0]!)
+    expect(fake.store.get(own)).toEqual(fake.processes[0])
+    await $.session.end(sessionEnd(fake.session))
+    expect(fake.store.has(own)).toBe(false)
+    // Another Claude process resumes the session first.
+    const other = { pid: 77, started: 'Tue Jan  2 00:00:00 2024' }
+    fake.processes.push(other)
+    fake.store.set(claimKey(fake.session, other), other)
+    const recorded = fake.binding()
+    const watches = fake.watches.length
+    const commands = fake.operations().length
+    await $.session.start(sessionStart)
+    await fake.settle()
+    expect((await $.prompt.submit(prompt('typed in the second window'))).drop).toBeUndefined()
+    // The band keeps saying so after the notice has scrolled away and a turn has run.
+    expect(await drawBandText($)).toContain('open in another Claude process (PID 77)')
+    await $.tool.call(bash('elsewhere', 'echo elsewhere'))
+    expect((await $.command.run(shareCommand)).text).toBe('Not syncing: this session is open in another Claude process (PID 77)')
+    await fake.settle()
+    await $.session.end(sessionEnd(fake.session))
+    expect(fake.records().map((record) => record.sequence)).toEqual([1])
+    expect(fake.watches.length).toBe(watches)
+    expect(fake.operations().length).toBe(commands)
+    expect(fake.binding()).toEqual(recorded)
+    expect(fake.store.get(claimKey(fake.session, other))).toEqual(other)
+    expect(fake.store.has(own)).toBe(false)
+    // That process goes without releasing its claim, as a crash leaves it, and the store is locked
+    // when this process would remove it: a claim of a process that is gone holds nobody off.
+    fake.processes.pop()
+    fake.failStoreDelete = true
+    await $.session.start(sessionStart)
+    await fake.settle()
+    expect(fake.store.has(claimKey(fake.session, other))).toBe(true)
+    expect(fake.store.get(own)).toEqual(fake.processes[0])
+    expect(await drawBandText($)).not.toContain('Not syncing')
+    expect((await $.prompt.submit(prompt('recorded again'))).drop).toBeUndefined()
+    await $.tool.call(bash('here', 'echo here'))
+    await fake.settle()
+    expect(fake.records().map((record) => record.sequence)).toEqual([1, 2])
+    fake.failStoreDelete = false
+    await $.session.end(sessionEnd(fake.session))
+    // The next look removes it.
+    await $.session.start(sessionStart)
+    await fake.settle()
+    expect(fake.store.has(claimKey(fake.session, other))).toBe(false)
+    await $.session.end(sessionEnd(fake.session))
+  })
+
+  test('sharing a session another Claude process claimed first creates nothing', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    const other = { pid: 77, started: 'Tue Jan  2 00:00:00 2024' }
+    fake.processes.push(other)
+    fake.store.set(claimKey(fake.session, other), other)
+    const commands = fake.operations().length
+    expect((await $.command.run(shareCommand)).text).toBe('Not syncing: this session is open in another Claude process (PID 77)')
+    await fake.settle()
+    expect(fake.operations().length).toBe(commands)
+    expect((fake.binding() !== undefined)).toBe(false)
+    expect(await drawBandText($)).toContain('open in another Claude process (PID 77)')
+    expect(fake.store.has(claimKey(fake.session, fake.processes[0]!))).toBe(false)
+    await $.session.end(sessionEnd(fake.session))
+  })
 })
 
 describe('recording', () => {
@@ -1267,7 +1421,7 @@ describe('recording', () => {
     const first = await fake.share($)
     expect(first).toContain('failed')
     expect(fake.records().map((record) => record.sequence)).toEqual([1])
-    const saved = fake.store.get(`session:${fake.session}`) as any
+    const saved = fake.binding() as any
     expect(saved).toMatchObject({ thread: fake.threadId, checkout: CHECKOUT, snapshot: true, next: 3 })
     expect(saved.pending.map((entry: any) => entry.sequence)).toEqual([2])
     const pendingFiles = new Map<string, string>(saved.pending[0].files.map((path: string) => [path, fake.files.get(path)]))
@@ -1282,7 +1436,7 @@ describe('recording', () => {
     expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
     expect(fake.records().map((record) => record.sequence)).toEqual([1, 2])
     expect(fake.server.records.get(2)?.line + '\n').toBe([...pendingFiles.values()].join(''))
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toEqual([])
+    expect((fake.binding() as any).pending).toEqual([])
     expect(fake.exports).toBe(1)
     expect(JSON.stringify(fake.records())).not.toContain('compacted-away')
     expect([...fake.files.values()].join('')).not.toContain('compacted-away')
@@ -1458,7 +1612,7 @@ describe('recording', () => {
     await fake.advance(2000)
     // The retry delivers the queued records; wait for them to be acknowledged, as a loaded machine can
     // leave that unfinished after the advance settles.
-    await fake.settleUntil(() => !(fake.store.get(`session:${fake.session}`) as { pending: unknown[] }).pending.length)
+    await fake.settleUntil(() => !(fake.binding() as { pending: unknown[] }).pending.length)
     expect(fake.appendCalls).toBe(calls + 2)
     expectStagedRecords(fake, [])
     fake.expectClean()
@@ -1514,13 +1668,13 @@ describe('recording', () => {
     expect(await fake.share($)).toContain('failed')
     expect(fake.records()).toHaveLength(2)
     const accepted = new Map(fake.server.records)
-    const pending = structuredClone((fake.store.get(`session:${fake.session}`) as any).pending)
+    const pending = structuredClone((fake.binding() as any).pending)
     expect(pending.map((entry: any) => entry.sequence)).toEqual([1, 2])
     expect(pending.every((entry: any) => entry.files.every((path: string) => fake.files.has(path)))).toBe(true)
     expect(fake.server.shared).toBe(true)
     fake.messages = [userText('changed after lost response')]
     expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toEqual([])
+    expect((fake.binding() as any).pending).toEqual([])
     expect(fake.server.records).toEqual(accepted)
     expect(fake.exports).toBe(1)
     // Nothing remains pending: a later live row takes the next sequence.
@@ -1557,14 +1711,14 @@ describe('recording', () => {
     const fake = fakeThreads(on, { messages: [userText('one')] })
     await $.session.start(sessionStart)
     await fake.share($)
-    const original = (fake.store.get(`session:${fake.session}`) as any).checkoutReference
+    const original = (fake.binding() as any).checkoutReference
     const worktree = `${CHECKOUT}/.claude/worktrees/feature`
     await $.tool.call({ tool: 'EnterWorktree', tool_use_id: 'enter', name: 'feature' } as never)
     await fake.settle()
     // A thread holds one worktree per Git checkout, so Claude's worktree replaces the session's.
     expect(fake.server.mount?.directory).toBe(worktree)
     expect([...fake.activeCheckouts.keys()]).toEqual([worktree])
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({
+    expect(fake.binding()).toMatchObject({
       checkout: worktree, worktreeReturn: { checkout: CHECKOUT, checkoutReference: original },
     })
     await $.tool.call(bash('in-worktree', 'echo edited'))
@@ -1575,7 +1729,7 @@ describe('recording', () => {
     await fake.settle()
     expect(fake.server.mount).toMatchObject({ directory: CHECKOUT, reference: original })
     expect([...fake.activeCheckouts.keys()]).toEqual([CHECKOUT])
-    const binding = fake.store.get(`session:${fake.session}`) as any
+    const binding = fake.binding() as any
     expect(binding).toMatchObject({ checkout: CHECKOUT, checkoutReference: original })
     expect(binding.worktreeReturn).toBeUndefined()
     await $.tool.call(bash('after-exit', 'echo back'))
@@ -1591,11 +1745,18 @@ describe('recording', () => {
     const directory = `${CONFIG}/delta-plugin/outbox/${fake.session}`
     fake.files.set(`${directory}/notes.json`, 'not a record')
     await $.session.start(sessionStart)
-    fake.failRemoval = true
     await fake.share($)
     await fake.settle()
     const first = [...fake.files.keys()].filter((path) => /\/1-\d+\.json$/.test(path))
+    // Less than a batch is acknowledged, so nothing is removed yet.
     expect(first.length).toBeGreaterThan(0)
+    expect(fake.removals).toBe(0)
+
+    // What gathered goes when the session next connects, and a removal that fails keeps the files.
+    fake.failRemoval = true
+    await $.session.end(sessionEnd(fake.session))
+    await $.session.start(sessionStart)
+    await fake.settle()
     expect(first.every((path) => fake.files.has(path))).toBe(true)
     expect(fake.logs.some((log) => log.includes('could not be removed'))).toBe(true)
 
@@ -1626,7 +1787,31 @@ describe('recording', () => {
     await $.session.end(sessionEnd(fake.session))
     await $.session.start(sessionStart)
     await fake.settle()
-    expect([...fake.files.keys()]).toEqual([`${directory}/notes.json`])
+    expect([...fake.files.keys()].filter((path) => path.startsWith(`${directory}/`))).toEqual([`${directory}/notes.json`])
+    fake.expectClean()
+  })
+
+  test('delivered records are removed from the outbox a batch at a time', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    await fake.settle()
+    const delivered = () => fake.binding().acknowledged
+    while (delivered() < OUTBOX_CLEANUP_BATCH - 1) {
+      await $.tool.call(bash(`call-${delivered()}`, 'echo row'))
+      await fake.settle()
+    }
+    expect(delivered()).toBe(OUTBOX_CLEANUP_BATCH - 1)
+    expect(fake.removals).toBe(0)
+    await $.tool.call(bash('fills-the-batch', 'echo row'))
+    await fake.settle()
+    const removals = fake.removals
+    expect(removals).toBeGreaterThan(0)
+    expect([...fake.files.keys()].filter((path) => path.includes(`/outbox/${fake.session}/`))).toEqual([])
+    await $.tool.call(bash('next-batch', 'echo row'))
+    await fake.settle()
+    expect(fake.removals).toBe(removals)
+    await $.session.end(sessionEnd(fake.session))
     fake.expectClean()
   })
 
@@ -1726,7 +1911,7 @@ describe('native turns', () => {
       await $.turn.start(turnStart('native-tool', 'run a command'))
       await fake.settleUntil(() => fake.starts().length > 0)
       const sequence = fake.starts()[0]!
-      const view = new RemoteView(fake.threadId, { thread: fake.threadId, items: {} })
+      const view = new RemoteView(fake.threadId, new MemoryLedger(fake.threadId))
       view.endSnapshot()
       const rows: PendingRow[] = []
       let consumed = 0
@@ -1741,7 +1926,7 @@ describe('native turns', () => {
             open: content.status !== 'completed' && content.status !== 'failed' }))
           await addRows(view, {
             append: async (row) => { rows.push(row); return {} },
-            save: async () => {}, held: () => false, current: () => true,
+            held: () => false, current: () => true,
             announce: () => {}, debug: () => {}, fail: (reason) => { throw new Error(reason) },
           })
         }
@@ -1876,7 +2061,7 @@ describe('native turns', () => {
     expect(fake.finishes()).toEqual([first])
     const idle = fake.records().find((record) => record.update?.state === 'idle')!
     expect(idle.sequence).toBeLessThan(second)
-    expect((fake.store.get(`session:${fake.session}`) as any).execution).toMatchObject({ sequence: second })
+    expect((fake.binding() as any).execution).toMatchObject({ sequence: second })
     await $.turn.complete(turnComplete('native-second'))
     await fake.settle()
     expect(fake.logs.some((log) => log.includes('agent is working'))).toBe(false)
@@ -1931,8 +2116,8 @@ describe('native turns', () => {
     // The hook awaited delivery, so the idle finish reached the thread before it returned and a
     // host that exits now has still delivered it.
     expect(fake.finishes()).toEqual(fake.starts())
-    expect((fake.store.get(`session:${fake.session}`) as any).execution).toBeUndefined()
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toEqual([])
+    expect((fake.binding() as any).execution).toBeUndefined()
+    expect((fake.binding() as any).pending).toEqual([])
     fake.expectClean()
   })
 
@@ -1961,7 +2146,7 @@ describe('native turns', () => {
     await fake.settle()
     // Delivery is still held, so read the durable outbox: the next turn's start and its output are
     // already recorded and correlated, and the held finish is still queued behind them.
-    const { pending } = fake.store.get(`session:${fake.session}`) as { pending: { files: string[] }[] }
+    const { pending } = fake.binding() as { pending: { files: string[] }[] }
     const staged = pending.map((entry) => JSON.parse(fake.files.get(entry.files[0]!)!))
     const startB = staged.find((record) => record.update?.sessionUpdate === 'state_update'
       && record.update.state === 'running' && record.sequence > first)!
@@ -2052,7 +2237,7 @@ describe('native turns', () => {
     await $.turn.complete(turnComplete('native-old'))
     await fake.settle()
     expect(fake.finishes()).toEqual([first])
-    expect((fake.store.get(`session:${fake.session}`) as any).execution)
+    expect((fake.binding() as any).execution)
       .toMatchObject({ sequence: second, turnId: 'native-new' })
     await $.turn.complete(turnComplete('native-new'))
     await fake.settle()
@@ -2138,7 +2323,7 @@ describe('native turns', () => {
       await fake.settle()
       expect(fake.aborts).toEqual(['native-unsaved'])
       expect(fake.starts()).toEqual([])
-      expect((fake.store.get(`session:${fake.session}`) as any).next).toBe(1)
+      expect((fake.binding() as any).next).toBe(1)
       expect(fake.statuses.some((status) => status?.includes('sharing paused'))).toBe(true)
       fake.expectClean()
     })
@@ -2171,7 +2356,7 @@ describe('native turns', () => {
     expect(fake.starts()).toEqual([1])
     expect(fake.finishes()).toEqual([1])
     expect(fake.aborts).toEqual([])
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ next: 3, pending: [] })
+    expect(fake.binding()).toMatchObject({ next: 3, pending: [] })
     fake.expectClean()
   })
 
@@ -2186,7 +2371,7 @@ describe('native turns', () => {
     expect((await $.prompt.submit(prompt('no receipt needed'))).drop).toBeUndefined()
     await $.turn.start(turnStart('native-pending'))
     await fake.settle()
-    let saved = fake.store.get(`session:${fake.session}`) as any
+    let saved = fake.binding() as any
     expect(saved.execution).toMatchObject({ sequence: 1, turnId: 'native-pending' })
     expect(saved.pending.map((entry: any) => entry.sequence)).toEqual([1])
     const file = saved.pending[0].files[0]
@@ -2198,7 +2383,7 @@ describe('native turns', () => {
     fake.appendOffline = false
     await fake.share($)
     await fake.settle()
-    saved = fake.store.get(`session:${fake.session}`) as any
+    saved = fake.binding() as any
     expect(saved.pending).toEqual([])
     expect(saved.execution).toBeUndefined()
     expect(fake.starts()).toEqual([1])
@@ -2216,21 +2401,21 @@ describe('native turns', () => {
     fake.appendFaults.push({ ack: (ack) => ({ ...ack, operation: 'turn_ended' }) })
     await $.turn.complete(turnComplete('native-wrong-end'))
     await fake.settle()
-    let saved = fake.store.get(`session:${fake.session}`) as any
+    let saved = fake.binding() as any
     expect(saved.execution).toBeUndefined()
     expect(saved.pending.map((entry: any) => entry.sequence)).toEqual([2])
     const file = saved.pending[0].files[0]
     const immutable = fake.files.get(file)
-    fake.failStoreSet = () => (fake.store.get(`session:${fake.session}`) as any).pending.length === 1
+    fake.failStoreSet = () => (fake.binding() as any).pending.length === 1
     await $.session.end(sessionEnd(fake.session))
     await $.session.start(sessionStart)
     await fake.settle()
     expect(fake.files.get(file)).toBe(immutable)
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toHaveLength(1)
+    expect((fake.binding() as any).pending).toHaveLength(1)
     fake.failStoreSet = false
     await fake.share($)
     await fake.settle()
-    saved = fake.store.get(`session:${fake.session}`) as any
+    saved = fake.binding() as any
     expect(saved.execution).toBeUndefined()
     expect(saved.pending).toEqual([])
     expect(fake.finishes()).toEqual([1])
@@ -2247,13 +2432,14 @@ describe('native turns', () => {
       : { schemaVersion: 1, sequence: 1, turn: { action: 'claim' }, ...patch }])
     // The manifest's sequence remains 1, even when the saved envelope disagrees; a resume clears
     // the end marker, so it is not part of the preserved binding.
-    const before = structuredClone(fake.store.get(`session:${fake.session}`)) as any
+    const before = structuredClone(fake.binding()) as any
     delete before.endedAt
-    const files = [...fake.files]
+    const records = () => [...fake.files].filter(([path]) => path.includes('/outbox/'))
+    const files = records()
     await $.session.start(sessionStart)
     await fake.settle()
-    expect(fake.store.get(`session:${fake.session}`)).toEqual(before)
-    expect([...fake.files]).toEqual(files)
+    expect(fake.binding()).toEqual(before)
+    expect(records()).toEqual(files)
     expect(fake.records()).toEqual([])
     expect(fake.operations()).not.toContain('append')
     expect(fake.statuses.some((status) => status?.includes('invalid pending record'))).toBe(true)
@@ -2270,7 +2456,7 @@ describe('native turns', () => {
     expect(fake.starts()).toEqual([])
     expect(fake.entered).toHaveLength(1)
     await $.turn.start(turnStart('native-1', 'build it'))
-    const saved = fake.store.get(`session:${fake.session}`) as any
+    const saved = fake.binding() as any
     const sequence = saved.execution.sequence
     expect(saved.execution.turnId).toBe('native-1')
     const start = JSON.parse(fake.files.get(saved.pending[0].files[0])!)
@@ -2364,7 +2550,7 @@ describe('native turns', () => {
     await fake.settle()
     expect(fake.aborts).toEqual(['native-fenced'])
     expect(fake.logs.filter((log) => log.includes('stopped Claude turn native-fenced'))).toHaveLength(1)
-    expect((fake.store.get(`session:${fake.session}`) as any).execution).toBeUndefined()
+    expect((fake.binding() as any).execution).toBeUndefined()
     // The stop still writes the turn's finish once the abort completes.
     await $.turn.complete(turnComplete('native-fenced', 'aborted'))
     await fake.settle()
@@ -2404,7 +2590,7 @@ describe('native turns', () => {
     const late = fake.updates().filter((record) => JSON.stringify(record).includes('slow-tool'))
     expect(late.every((record) => record.turnSequence === first)).toBe(true)
     expect(fake.aborts).toEqual(['native-earlier'])
-    expect((fake.store.get(`session:${fake.session}`) as any).execution).toMatchObject({ sequence: second, turnId: 'native-later' })
+    expect((fake.binding() as any).execution).toMatchObject({ sequence: second, turnId: 'native-later' })
     await $.turn.complete(turnComplete('native-later'))
     await fake.settle()
     expect(fake.finishes()).toContain(second)
@@ -2460,7 +2646,7 @@ describe('native turns', () => {
     await restarting
     await fake.settle()
     expect(fake.aborts).toEqual([])
-    expect((fake.store.get(`session:${fake.session}`) as any).execution).toBeUndefined()
+    expect((fake.binding() as any).execution).toBeUndefined()
     expect(fake.finishes()).toEqual(fake.starts())
     expect(JSON.stringify(await $.ui.render(abovePrompt))).toContain(LIVE)
     await $.turn.complete(turnComplete('native-queued-loss'))
@@ -2567,14 +2753,14 @@ describe('the watch', () => {
     const fake = fakeThreads(on, { messages: [userText('one')] })
     await $.session.start(sessionStart)
     await fake.share($)
-    const original = structuredClone(fake.store.get(`session:${fake.session}`) as any)
+    const original = structuredClone(fake.binding() as any)
     const commands = fake.operations().length
     const worktrees = { status: 'unavailable',
       error: { code: 'failed', reason: 'storage', message: 'Attachment storage cannot be read' } }
     fake.statusPatch = { worktrees }
     await $.tool.call(bash('inspection-pending', 'echo queued'))
     await fake.settle()
-    const saved = structuredClone(fake.store.get(`session:${fake.session}`) as any)
+    const saved = structuredClone(fake.binding() as any)
     expect(saved).toMatchObject({
       thread: original.thread, checkout: original.checkout, checkoutReference: original.checkoutReference,
       next: original.next + 1, pending: [{ sequence: original.next }],
@@ -2584,12 +2770,12 @@ describe('the watch', () => {
     expect((await $.prompt.submit(prompt('unsafe inspection'))).drop).toBeDefined()
     expect(fake.logs.some((log) => log.includes(worktrees.error.code))).toBe(true)
     expect(fake.records()).toHaveLength(1)
-    expect(fake.store.get(`session:${fake.session}`)).toEqual(saved)
+    expect(fake.binding()).toEqual(saved)
     await $.session.end(sessionEnd(fake.session))
     await $.session.start(sessionStart)
     await fake.settle()
     expect((await $.prompt.submit(prompt('still unavailable'))).drop).toBeDefined()
-    expect(fake.store.get(`session:${fake.session}`)).toEqual(saved)
+    expect(fake.binding()).toEqual(saved)
     for (const [path, contents] of files) expect(fake.files.get(path)).toBe(contents)
     expectNoSetupCommands(fake, commands)
     expect(fake.records()).toHaveLength(1)
@@ -2599,7 +2785,7 @@ describe('the watch', () => {
     await fake.settle()
     expect(fake.records()).toHaveLength(2)
     expect(fake.server.records.get(original.next)?.line + '\n').toBe([...files.values()].join(''))
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toEqual([])
+    expect((fake.binding() as any).pending).toEqual([])
     fake.expectClean()
   })
 
@@ -2623,7 +2809,7 @@ describe('the watch', () => {
     const fake = fakeThreads(on, { messages: [userText('one')] })
     await $.session.start(sessionStart)
     await fake.share($)
-    const binding = fake.store.get(`session:${fake.session}`) as any
+    const binding = fake.binding() as any
     const inactive = { reference: binding.checkoutReference, checkouts: [{ directory: binding.checkout, state: 'inactive', active: false }] }
     fake.statusPatch = { worktrees: { status: 'available', items: [inactive] } }
     await $.tool.call(bash('while-inactive', 'echo queued'))
@@ -2654,7 +2840,7 @@ describe('the watch', () => {
     expect((await $.prompt.submit(prompt('ready again'))).drop).toBeUndefined()
     await $.turn.start(turnStart('synced', 'ready again'))
     await fake.settle()
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toEqual([])
+    expect((fake.binding() as any).pending).toEqual([])
     expect(fake.records().length).toBeGreaterThan(1)
     fake.expectClean()
   })
@@ -2672,7 +2858,7 @@ describe('the watch', () => {
     await $.tool.call(bash('large-status', 'echo local'))
     await fake.settle()
     expect(fake.records()).toHaveLength(2)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({
+    expect(fake.binding()).toMatchObject({
       thread: fake.threadId, checkoutReference: fake.server.mount!.reference, next: 3, pending: [],
     })
     fake.expectClean()
@@ -2760,7 +2946,7 @@ describe('the watch', () => {
     let release!: () => void
     const held = new Promise<void>((resolve) => { release = resolve })
     fake.holdStoreGet = (key) => {
-      if (key.startsWith('plugin-update:')) return
+      if (key.startsWith('plugin-update:') || key.startsWith('owner:')) return
       if (++reads !== nth) return undefined
       entered()
       return held
@@ -2882,9 +3068,9 @@ describe('the watch', () => {
     const sequence = fake.starts()[0]!
     await $.session.end(sessionEnd(fake.session))
     // Restore an abandoned execution to exercise observer-only resume recovery.
-    const saved = structuredClone(fake.store.get(`session:${fake.session}`) as any)
+    const saved = structuredClone(fake.binding() as any)
     saved.execution = { sequence, turnId: 'previous-host-turn' }
-    fake.store.set(`session:${fake.session}`, saved)
+    fake.setBinding(fake.session, saved)
     fake.server.turn = { sequence, status: 'running' }
     let release!: () => void
     fake.holdStatus = new Promise<void>((resolve) => { release = resolve })
@@ -2896,8 +3082,8 @@ describe('the watch', () => {
     fake.upsert(remoteItem('Changed during inspection'))
     fake.live()!.frame({ type: 'producer.turn', sequence, status: 'superseded' })
     await fake.settle()
-    expect((fake.store.get(`session:${fake.session}`) as any).execution).toBeUndefined()
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).not.toEqual([])
+    expect((fake.binding() as any).execution).toBeUndefined()
+    expect((fake.binding() as any).pending).not.toEqual([])
     fake.holdStatus = undefined
     release()
     await starting
@@ -2911,7 +3097,7 @@ describe('the watch', () => {
     await $.session.start(sessionStart)
     await fake.share($)
     await $.session.end(sessionEnd(fake.session))
-    const saved = structuredClone(fake.store.get(`session:${fake.session}`) as any)
+    const saved = structuredClone(fake.binding() as any)
     // A resume clears the end marker, so it is not part of the preserved binding.
     delete saved.endedAt
     let release!: () => void
@@ -2931,7 +3117,7 @@ describe('the watch', () => {
     await $.session.start(sessionStart)
     release()
     await fake.settle()
-    expect(fake.store.get(`session:${fake.session}`)).toEqual(saved)
+    expect(fake.binding()).toEqual(saved)
     expect(JSON.stringify(await $.ui.render(abovePrompt))).toContain(LIVE)
     expect((await $.prompt.submit(prompt('after inspection restart'))).drop).toBeUndefined()
     fake.expectClean()
@@ -3052,6 +3238,13 @@ describe('remote activity', () => {
     await fake.advance(1000)
     expect(fake.live()?.ready).toBe(true)
     expect(fake.rows.filter((row) => row.includes('item a'))).toEqual([])
+    // The corrections were saved to the session's files, which a later start reads before the store.
+    const offered = fake.rows.length
+    await $.session.end(sessionEnd(fake.session))
+    await $.session.start(sessionStart)
+    await fake.settle()
+    expect(fake.live()?.ready).toBe(true)
+    expect(fake.rows.length).toBe(offered)
     fake.expectClean()
   })
 
@@ -3223,6 +3416,38 @@ describe('remote activity', () => {
     expect(JSON.stringify(await $.ui.render({ ...commandOutput('', '.'), requestId: 'unknown-row' })))
       .toContain('the output row')
     expect(fake.logs.join('\n')).not.toContain('Please rename the flag.')
+    // A row an earlier process drew is in the session's rows log, whose last row was cut short.
+    const rows = `${CONFIG}/delta-plugin/sessions/${fake.session}/rows`
+    expect(fake.files.get(`${rows}-0`)).toContain('delta--output-a\ta\n')
+    fake.files.set(`${rows}-0`, 'earlier-echo\t\nearlier-row\ta\ncut-row\ta')
+    await $.session.end(sessionEnd(fake.session))
+    await $.session.start(sessionStart)
+    await fake.settle()
+    expect(JSON.stringify(await $.ui.render({ ...commandOutput('', '.'), requestId: 'earlier-row' }))).toContain('Please rename the flag.')
+    expect(JSON.stringify(await $.ui.render({ ...commandOutput('', '.'), requestId: 'cut-row' }))).toContain('the output row')
+    fake.expectClean()
+  })
+
+  test('a row an earlier version stored still draws once its key has moved to the rows log', async ($, on) => {
+    const fake = fakeThreads(on)
+    fake.showRuns = 'queued'
+    await $.session.start(sessionStart)
+    await fake.share($)
+    fake.upsert(remoteItem('Please rename the flag.', { id: 'a' }))
+    await fake.settle()
+    await drawReady($, fake)
+    await $.session.end(sessionEnd(fake.session))
+    // The ledger key is deleted first, and the wait after it holds the rows back.
+    fake.store.set(`appended:${fake.session}`, { thread: 'stale', items: {} })
+    fake.store.set(`drawn:${fake.session}:earlier-row`, 'a')
+    await $.session.start(sessionStart)
+    await fake.settle()
+    // The rows log is read here, before the earlier version's row is in it.
+    expect(JSON.stringify(await $.ui.render({ ...commandOutput('', '.'), requestId: 'unknown-row' }))).toContain('the output row')
+    expect(fake.store.has(`drawn:${fake.session}:earlier-row`)).toBe(true)
+    await fake.advanceUntil(() => !fake.store.has(`drawn:${fake.session}:earlier-row`), DELETE_GAP_MS)
+    expect(JSON.stringify(await $.ui.render({ ...commandOutput('', '.'), requestId: 'earlier-row' }))).toContain('Please rename the flag.')
+    await $.session.end(sessionEnd(fake.session))
     fake.expectClean()
   })
 
@@ -3813,7 +4038,7 @@ describe('the recording contract', () => {
     expect(fake.server.mount).toBeUndefined()
     expect(fake.server.shared).toBe(false)
     expect(fake.records()).toEqual([])
-    expect(fake.store.get(`session:${fake.session}`)).toBeUndefined()
+    expect(fake.binding()).toBeUndefined()
     expect([...fake.files.keys()]).toEqual([])
     expect(fake.contractChecks).toBe(1)
     // The refusal is not remembered: an updated Delta shares the same session.
@@ -3859,13 +4084,13 @@ describe('the recording contract', () => {
     const fake = fakeThreads(on, { messages: [userText('one')] })
     await $.session.start(sessionStart)
     await fake.share($)
-    const binding = structuredClone(fake.store.get(`session:${fake.session}`))
+    const binding = structuredClone(fake.binding())
     await $.session.end(sessionEnd(fake.session))
     const watches = fake.watches.length
     // A resumed session re-checks; a Delta that now speaks only a newer contract blocks it.
     fake.contractRange = { min: 14, max: 15 }
     await $.session.start(sessionStart)
-    expect(fake.store.get(`session:${fake.session}`)).toEqual(binding)
+    expect(fake.binding()).toEqual(binding)
     expect(fake.watches.length).toBe(watches)
     expect(await drawBandText($)).toContain('Update the Delta plugin')
     expect(fake.logs.join('\n')).toContain('Update the Delta plugin')
@@ -3881,7 +4106,7 @@ describe('the recording contract', () => {
     // A thread and a queued first record, but no committed snapshot: activation recovers the
     // outbox without starting participation, which is where the contract is otherwise read.
     await seedPending(fake, [{ schemaVersion: 1, sequence: 1, update: { sessionUpdate: 'state_update', state: 'idle' } }])
-    fake.store.set(`session:${fake.session}`, { ...fake.store.get(`session:${fake.session}`) as object, snapshot: false })
+    fake.setBinding(fake.session, { ...fake.binding() as object, snapshot: false })
     const checksAtAppend: number[] = []
     fake.holdRun = (operation) => { if (operation === 'append') checksAtAppend.push(fake.contractChecks) }
     // An incompatible CLI is refused before anything is appended.
@@ -3898,7 +4123,7 @@ describe('the recording contract', () => {
     await fake.settleUntil(() => checksAtAppend.length > 0)
     expect(checksAtAppend).toEqual([checks + 1])
     expect(fake.producerNames()).toEqual(['Claude Code'])
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ pending: [] })
+    expect(fake.binding()).toMatchObject({ pending: [] })
     fake.expectClean()
   })
 
@@ -3908,7 +4133,7 @@ describe('the recording contract', () => {
     await fake.share($)
     await $.session.end(sessionEnd(fake.session))
     await seedPending(fake, [{ schemaVersion: 1, sequence: 1, update: { sessionUpdate: 'state_update', state: 'idle' } }])
-    fake.store.set(`session:${fake.session}`, { ...fake.store.get(`session:${fake.session}`) as object, snapshot: false })
+    fake.setBinding(fake.session, { ...fake.binding() as object, snapshot: false })
     // Recovery asks a CLI too old for this plugin, and the session ends and resumes before the answer arrives.
     let answer!: () => void
     const held = new Promise<void>((resolve) => { answer = resolve })
@@ -3929,7 +4154,7 @@ describe('the recording contract', () => {
     // The stale refusal is neither remembered nor shown: the resumed session asked again and appended once.
     expect(fake.contractChecks).toBe(checks + 1)
     expect(fake.producerNames()).toEqual(['Claude Code'])
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ pending: [] })
+    expect(fake.binding()).toMatchObject({ pending: [] })
     fake.expectClean()
   })
 })
@@ -3960,7 +4185,7 @@ describe('recording titles', () => {
     await stop({ type: 'custom-title', customTitle: 'Parser rewrite', sessionId: fake.session },
       { type: 'ai-title', aiTitle: 'Something else', sessionId: fake.session })
     expect(titles(fake)).toEqual(['Fix the parser', 'Parser rewrite'])
-    expect((fake.store.get(`session:${fake.session}`) as { title?: unknown }).title).toBe('Parser rewrite')
+    expect((fake.binding() as { title?: unknown }).title).toBe('Parser rewrite')
     // Each read starts where the last one ended, never at the start of the file again.
     const reads = fake.commands.filter((argv) => argv[0] === 'tail').map((argv) => Number(argv[2]!.slice(1)))
     expect(reads[0]).toBe(1)
@@ -3984,7 +4209,7 @@ describe('recording titles', () => {
       JSON.stringify({ type: 'ai-title', aiTitle: 'Fix the parser', sessionId: fake.session }) + '\n')
     await fake.advance(TITLE_POLL_DELAYS_MS[0]!)
     // Staged while the thread is still being attached, with no reply yet and before the turn ends.
-    const stored = fake.store.get(`session:${fake.session}`) as { thread?: unknown; title?: unknown }
+    const stored = fake.binding() as { thread?: unknown; title?: unknown }
     expect(stored.thread).toBeUndefined()
     expect(stored.title).toBe('Fix the parser')
     release()
@@ -4114,7 +4339,7 @@ describe('recording titles', () => {
     await fake.settle()
     expect(fake.records().flatMap((record) =>
       record.update?.sessionUpdate === 'session_info_update' ? [record.update.title] : [])).toEqual(['Found it'])
-    expect((fake.store.get(`session:${fake.session}`) as { transcript?: unknown }).transcript).toBe(transcript)
+    expect((fake.binding() as { transcript?: unknown }).transcript).toBe(transcript)
     fake.expectClean()
   })
 
@@ -4122,12 +4347,17 @@ describe('recording titles', () => {
     const fake = fakeThreads(on, { messages: [userText('initial')] })
     await $.session.start(sessionStart)
     await fake.share($)
+    await fake.settle()
+    // Counted from here: pruning also lists the projects when a session starts, and the share has
+    // already looked once.
+    const lookups = () => fake.listed.filter((path) => path === `${CONFIG}/projects`).length
+    const before = lookups()
     for (let turn = 1; turn <= 5; turn++) {
       await $.turn.start(turnStart(`turn-${turn}`, 'hello'))
       await $.turn.complete(turnComplete(`turn-${turn}`))
       await fake.settle()
     }
-    expect(fake.listed.filter((path) => path === `${CONFIG}/projects`)).toHaveLength(3)
+    expect(lookups() - before).toBe(2)
     fake.expectClean()
   })
 

@@ -9,7 +9,8 @@ import {
   isThoughtItem, itemAuthor, itemDisplay, itemMarkdown, keyedComment, type PendingRow, personParagraphs,
 } from './conversation'
 import { DrawQueue, EMPTY_ROW_TEXT, shownItemId } from './row-delivery'
-import { drawnRowKey, type HookEvent, type HookNext, ledgerKey, report, stateFor } from '../core/session-state'
+import { addMissingRows, openRowsLog, type ShownRow, ShownRows } from './shown-rows'
+import { type HookEvent, type HookNext, report, sessions, stateFor } from '../core/session-state'
 import type { Host } from '../core/host'
 import { personColor, personKey, toolRowParts } from '../band/status'
 import { errorText } from '../core/text'
@@ -19,10 +20,6 @@ import { openSubthread } from '../setup/commands'
 /** Rows waiting to be drawn into Claude's transcript, one at a time. */
 const drawQueue = new DrawQueue()
 let drawing = false
-/** A stored row of the plugin's own `show` run: the item its output row draws, or its echo. */
-type ShownRow = string | { echo: true }
-/** What each stored row of the plugin's own `show` run is, by the row's message id. */
-const shownRows = new Map<string, ShownRow>()
 /** The pass adding the watched thread's completed items to Claude's transcript, while one runs. */
 export let settling: Promise<void> | undefined
 /** The last notice a failed pass showed, so the same failure is shown once. */
@@ -56,8 +53,11 @@ async function flushNotes(host: Host, session: string) {
   const runtime = stateFor(session)
   for (const text of runtime.notes.splice(0)) {
     host.ui.log(`Adding a row to Claude's context: ${text.split('\n', 1)[0]}`, { to: 'debug' })
-    try { await host.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }) }
-    catch (error) { host.ui.log(`Couldn't add a Delta worktree update to Claude's context: ${String(error)}`, { to: 'debug' }) }
+    try {
+      await host.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
+    } catch (error) {
+      host.ui.log(`Couldn't add a Delta worktree update to Claude's context: ${String(error)}`, { to: 'debug' })
+    }
   }
 }
 
@@ -105,8 +105,12 @@ export async function drainMessages(host: Host) {
       if (watchedSession() !== session || rowsHeld(session)) break
       const entry = drawQueue.shift()!
       let answer: string | undefined
-      try { answer = (await host.command.run({ command: 'delta', args: `show ${entry.id}` })).text }
-      catch (error) { entry.settle({ deny: errorText(error) }); continue }
+      try {
+        answer = (await host.command.run({ command: 'delta', args: `show ${entry.id}` })).text
+      } catch (error) {
+        entry.settle({ deny: errorText(error) })
+        continue
+      }
       if (answer === undefined || UNANSWERED_COMMAND.test(answer))
         entry.settle({ deny: "this host did not run the plugin's own command" })
       else host.ui.log(`Ran the plugin's own command to draw the Delta item ${entry.id}.`, { to: 'debug' })
@@ -174,7 +178,6 @@ export function settleRemote(host: Host, session: string): Promise<void> | undef
       const view = feed.view
       if (view) await addRows(view, {
         append: (row) => appendRow(host, session, row),
-        save: (ledger) => host.store.set(ledgerKey(session), ledger),
         held: () => rowsHeld(session),
         current: owns,
         announce: (text) => showToPerson(host, text),
@@ -212,28 +215,40 @@ export async function storeShownRow(host: Host, row: string, shown: { item?: str
   if (shown.echo) await rememberShownRow(host, row, { echo: true })
 }
 
-/**
- * Remember what a stored row of the plugin's own `show` run is, so it draws the same after a restart
- * or resume; one the store refuses is still remembered by this process.
- */
+function shownRowsOf(host: Host, session: string): ShownRows {
+  const runtime = stateFor(session)
+  runtime.shownRows ??= new ShownRows(host, session)
+  return runtime.shownRows
+}
+
+/** Remember what a stored row of the plugin's own `show` run is, so it draws the same after a restart or resume. */
 async function rememberShownRow(host: Host, row: string, shown: ShownRow) {
-  shownRows.set(row, shown)
-  try { await host.store.set(drawnRowKey(await host.session.id(), row), shown) }
-  catch (error) { host.ui.log(`Couldn't remember a drawn Delta row (${String(error)}).`, { to: 'debug' }) }
+  try {
+    await shownRowsOf(host, await host.session.id()).remember(row, shown)
+  } catch (error) {
+    host.ui.log(`Couldn't remember a drawn Delta row (${String(error)}).`, { to: 'debug' })
+  }
+}
+
+/**
+ * Add `rows`, which an earlier version of the plugin kept in the store, to `session`'s rows log.
+ * Rejects unless the log then holds every one.
+ */
+export async function adoptShownRows(host: Host, session: string, rows: readonly [row: string, shown: ShownRow][]) {
+  if (sessions.has(session)) {
+    // The session draws its rows here, so it has to know these too.
+    await shownRowsOf(host, session).adopt(rows)
+  } else {
+    await addMissingRows(await openRowsLog(host, session), rows)
+  }
+
+  const written = new Set((await openRowsLog(host, session)).entries.map(([row]) => row))
+  if (!rows.every(([row]) => written.has(row))) throw new Error(`the rows log of session ${session} lacks a row just added`)
 }
 
 /** What a stored row of the plugin's own `show` run is, by the row's message id. */
 async function shownRow(host: Host, row: string): Promise<ShownRow | undefined> {
-  const known = shownRows.get(row)
-  if (known !== undefined) return known
-  try {
-    // Only this plugin writes these keys, and it writes a ShownRow; the value is checked below.
-    const stored = await host.store.get(drawnRowKey(await host.session.id(), row)) as ShownRow | undefined
-    if (typeof stored === 'string' || stored?.echo === true) {
-      shownRows.set(row, stored)
-      return stored
-    }
-  } catch { /* not known by its id */ }
+  return shownRowsOf(host, await host.session.id()).shown(row)
 }
 
 /**

@@ -631,11 +631,11 @@ describe('Delta threads as subagents', () => {
 
     // Another session in this process records the same conversation and is told again.
     const first = fake.session
-    const binding = fake.store.get(`session:${first}`) as Record<string, unknown>
+    const binding = fake.binding(first) as Record<string, unknown>
     await $.session.end(sessionEnd(first))
     fake.session = 'second-session'
     fake.producer = first
-    fake.store.set(`session:${fake.session}`, { ...binding, session: fake.session, producer: first })
+    fake.setBinding(fake.session, { ...binding, session: fake.session, producer: first })
     await $.session.start(sessionStart)
     await fake.settle()
     // The second session watches the thread once a prompt needs it.

@@ -3,24 +3,25 @@
  * retries, turn executions, checkout verification, capture failures, and refused offline changes.
  */
 import type { ApiMessage } from 'claude-code'
-import { activationIncomplete, captureDecided, noticeSession, outbox, sessionBegun } from '../setup/activation'
-import type { Entry } from '../subagents/children'
+import { activating, activationIncomplete, captureDecided, noticeSession, outbox, sessionBegun } from '../setup/activation'
 import { capturedMessage, isOmittedTool, messageUpdates, resultUpdate, taskNotice, toolInfo, type Update } from './content'
 import { deliveryFailure, deliveryRetryDelay } from './delivery-policy'
 import {
   requireContract, stopWorktreeMount, threadAppend, threadDiscard, threadFork, threadStatus, verifiedContract,
 } from '../cli/delta-cli'
 import { isAskingOwnQuestion, notifyOnce } from '../setup/interaction'
+import { pendingCount } from '../core/binding'
 import { isJsonObject } from '../core/json'
 import {
-  acknowledgedOutboxFiles, acknowledgedPrefix, appendBatch, outboxChunks, outboxRemoval, pendingRecordTurn,
+  acknowledgedOutboxFiles, acknowledgedPrefix, appendBatch, outboxChunks, pendingRecordTurn,
 } from './outbox'
 import { pathKey, samePath } from '../core/paths'
 import {
-  activation, type Binding, boundDirectory, digest, type HookEvent, type HookNext, isPaused, load, pauseCheckout,
+  activation, type Binding, boundDirectory, type HookEvent, type HookNext, isPaused, load, pauseCheckout,
   producerOf, recoveryAdvice, recoveryCommand, report, requests, resumeCheckout, save, serial, sessions,
   type SessionState, stateFor, stillActive,
 } from '../core/session-state'
+import { removeFiles } from '../core/files'
 import type { Host } from '../core/host'
 import { children, deliverChild, stopReasonOf } from '../subagents/subagents'
 import {
@@ -45,7 +46,6 @@ export type RecordBody =
     threadSummary: { generatedTitle: string; summary: string; keywords: string[]; intents: string[] } | null
     sourceVersion: string
   } }
-export type CleanupPlan = { session: string; root: string; next: number; pending: { sequence: number; files: string[] }[] }
 const LIVE_ACTIVITY_ORIGIN = {
   work_origin: 'external_agent',
   interaction_surface: 'cli',
@@ -145,7 +145,7 @@ export async function stageRecord(host: Host, binding: Binding, body: RecordBody
 }
 
 /** Stage one record in the outbox folder `folder`, which holds one recorded conversation's records. */
-export async function stageOutboxRecord<T extends { next: number; pending: Entry[] }>(
+export async function stageOutboxRecord<T extends { next: number }>(
   host: Host, folder: string, binding: T, body: RecordBody,
 ): Promise<T> {
   // Delta shows a plan only on a turn and rejects one outside it, which would stop recording, so a
@@ -153,14 +153,11 @@ export async function stageOutboxRecord<T extends { next: number; pending: Entry
   if (body.update?.sessionUpdate === 'plan_update' && body.turnSequence === undefined) return binding
   const sequence = binding.next
   const line = JSON.stringify({ schemaVersion: 1, sequence, ...body }) + '\n'
-  const files: string[] = []
-  for (const chunk of outboxChunks(line, sequence)) {
-    const path = `${outbox}/${folder}/${sequence}-${files.length}.json`
-    await host.fs.write(path, chunk)
-    files.push(path)
-  }
-  // Only reference fully written immutable files. An interrupted write leaves orphans.
-  binding.pending.push({ sequence, files, digest: await digest(line) })
+  const chunks = outboxChunks(line, sequence)
+  for (let chunk = 0; chunk < chunks.length; chunk++)
+    await host.fs.write(`${outbox}/${folder}/${sequence}-${chunk}.json`, chunks[chunk]!)
+  // A record counts as staged only once its binding is saved with `next` past it. An interrupted
+  // staging leaves files no binding counts, which the next record of that sequence writes over.
   binding.next = sequence + 1
   return binding
 }
@@ -171,40 +168,48 @@ async function writeRecord(host: Host, binding: Binding, body: RecordBody): Prom
   return next
 }
 
-async function readRecord(host: Host, entry: Entry): Promise<string> {
-  const line = (await Promise.all(entry.files.map((path) => host.fs.read(path)))).join('')
-  if (await digest(line) !== entry.digest)
-    throw new Error(`outbox record ${entry.sequence} changed on disk; sharing paused`)
+/**
+ * Read the record staged as `sequence` in the outbox folder `folder`. Its chunks are numbered from 0
+ * and only the last ends the line, so chunks a longer record left under the same sequence, from a
+ * staging that was never saved, are not read.
+ */
+async function readRecord(host: Host, folder: string, sequence: number): Promise<string> {
+  let line = ''
+  for (let chunk = 0; !line.endsWith('\n'); chunk++) {
+    try { line += await host.fs.read(`${outbox}/${folder}/${sequence}-${chunk}.json`) }
+    catch (error) { throw new Error(`outbox record ${sequence} is missing on disk; sharing paused`, { cause: error }) }
+  }
   return line
 }
 
-export async function collectAcknowledgedOutbox(host: Host, plan: CleanupPlan) {
-  const { session, root, next, pending } = plan
-  if (!/^[A-Za-z0-9_-]+$/.test(session)) throw new Error('Invalid outbox session directory')
-  const frontier = pending.reduce((value, entry) => Math.min(value, entry.sequence), next)
-  if (frontier <= 1) return
-  const directory = `${root}/${session}`
+/** Remove the records through `acknowledged` from the outbox folder `folder`. */
+export async function collectAcknowledgedOutbox(host: Host, folder: string, acknowledged: number) {
+  if (!/^[A-Za-z0-9_-]+$/.test(folder)) throw new Error('Invalid outbox session directory')
+  if (acknowledged < 1) return
+  const directory = `${outbox}/${folder}`
   if (!await host.fs.exists(directory)) return
-  const files = acknowledgedOutboxFiles(directory, next, pending, await host.fs.list(directory))
-  const windows = await host.env.os() === 'Windows_NT'
-  // Keep command lines bounded, including Windows' smaller process argument limit.
-  for (let offset = 0; offset < files.length; offset += 64) {
-    const removal = outboxRemoval(files.slice(offset, offset + 64), windows)
-    const result = await host.process.run(removal.argv, { stdin: removal.stdin, timeoutMs: 30_000 })
-    if (result.exitCode !== 0)
-      throw new Error(result.stderr.trim() || `file removal exited ${result.exitCode}`)
-  }
+  const files = acknowledgedOutboxFiles(directory, acknowledged, await host.fs.list(directory))
+  await removeFiles(host, files)
 }
 
-/** Schedule from an acknowledged saved binding, never from mutable staging state. */
-export function scheduleOutboxCleanup(host: Host, binding: Binding) {
+/**
+ * How many acknowledged records an outbox gathers before delivery removes them. Before Claude Code
+ * 2.1.333 each removal spawns a process, which costs a few hundred milliseconds on Windows, so one
+ * per acknowledgment is too many.
+ */
+export const OUTBOX_CLEANUP_BATCH = 64
+
+/**
+ * Schedule the removal of the records `binding` acknowledges, once at least `least` of them have
+ * gathered since the last removal. Schedule from an acknowledged saved binding, never from mutable
+ * staging state.
+ */
+export function scheduleOutboxCleanup(host: Host, binding: Binding, least = 1) {
   const runtime = sessions.get(binding.session)
   // The outbox folder belongs to the session the conversation continued in.
   if (!runtime || binding.continuedIn) return
-  runtime.cleanupPlan = {
-    session: producerOf(binding), root: outbox, next: binding.next,
-    pending: binding.pending.map((entry) => ({ sequence: entry.sequence, files: [...entry.files] })),
-  }
+  if (binding.acknowledged - (runtime.cleanedThrough ?? 0) < least) return
+  runtime.cleanupPlan = { folder: producerOf(binding), acknowledged: binding.acknowledged }
   if (runtime.cleanupTask) return
   const task = cleanupOutbox(host, binding.session)
   runtime.cleanupTask = task
@@ -229,17 +234,16 @@ async function cleanupOutbox(host: Host, session: string) {
   while (runtime.cleanupPlan) {
     const plan = runtime.cleanupPlan
     runtime.cleanupPlan = undefined
-    const frontier = plan.pending.reduce((value, entry) => Math.min(value, entry.sequence), plan.next)
-    if (frontier <= (runtime.cleanedThrough ?? 1)) continue
+    if (plan.acknowledged <= (runtime.cleanedThrough ?? 0)) continue
     try {
-      await collectAcknowledgedOutbox(host, plan)
-      runtime.cleanedThrough = frontier
+      await collectAcknowledgedOutbox(host, plan.folder, plan.acknowledged)
+      runtime.cleanedThrough = plan.acknowledged
       const hadError = runtime.cleanupError !== undefined
       runtime.cleanupError = undefined
       // A redraw is best effort; the band reads the cleared error at its next draw anyway.
       try { if (hadError) host.ui.invalidate() } catch {}
     } catch (error) {
-      const message = `Delivered Delta records could not be removed from the local outbox: ${errorText(error)}. Delivery can continue; cleanup retries on later acknowledgments or session activation.`
+      const message = `Delivered Delta records could not be removed from the local outbox: ${errorText(error)}. Delivery can continue; cleanup retries on later acknowledgments or when the session next connects.`
       await reportCleanupIssue(host, session, message)
       return
     }
@@ -328,7 +332,7 @@ async function drainPending(host: Host, session: string): Promise<boolean> {
       const binding = await serial(async () => load(host, session))
       // A conversation that continued in another session delivers from there.
       // A paused session keeps its queue until /delta share syncs it again.
-      if (!binding.thread || !binding.pending.length || binding.continuedIn || binding.stopped) return true
+      if (!binding.thread || !pendingCount(binding) || binding.continuedIn || binding.stopped) return true
       // A recovered outbox checks the CLI's contract before its first append, so an incompatible CLI
       // records nothing. An answer that arrives after the session ended or was activated again belongs
       // to that earlier lifetime: it neither appends nor reports, and the current one checks for itself.
@@ -357,14 +361,14 @@ async function drainPending(host: Host, session: string): Promise<boolean> {
       }
       const { count, fenced, failure } = await appendPending(host, {
         reference: binding.locator ?? binding.thread, thread: binding.thread, externalId: producerOf(binding),
-        local: recordsOffline(session, binding),
-      }, binding.pending)
+        folder: producerOf(binding), local: recordsOffline(session, binding),
+      }, binding)
       if (count) {
         await serial(async () => {
           const current = await load(host, session)
-          const acknowledged = { ...current, pending: current.pending.slice(count) }
+          const acknowledged = { ...current, acknowledged: current.acknowledged + count }
           await save(host, acknowledged)
-          scheduleOutboxCleanup(host, acknowledged)
+          scheduleOutboxCleanup(host, acknowledged, OUTBOX_CLEANUP_BATCH)
         })
       }
       // A `fenced` receipt names the turn Delta already superseded. A fence for the running turn
@@ -380,7 +384,8 @@ async function drainPending(host: Host, session: string): Promise<boolean> {
 }
 
 /**
- * Send the leading pending records to `target.reference` in one bounded append, as `externalId`.
+ * Send the leading unacknowledged records of the outbox folder `target.folder` to `target.reference`
+ * in one bounded append, as `externalId`.
  *
  * Returns how many leading records Delta acknowledged, the turns it fenced among them, and why the
  * rest were not acknowledged. Throws only when the append's outcome is unknown, so nothing counts as
@@ -388,26 +393,23 @@ async function drainPending(host: Host, session: string): Promise<boolean> {
  */
 export async function appendPending(
   host: Host,
-  target: { reference: string; thread: string; externalId: string; local: boolean },
-  pending: readonly Entry[],
+  target: { reference: string; thread: string; externalId: string; folder: string; local: boolean },
+  frontier: { next: number; acknowledged: number },
 ): Promise<{ count: number; fenced: number[]; failure?: DeltaCommandError }> {
   // Keep stdout well below process.run's 4 MiB capture limit.
-  const batch: Entry[] = []
-  const turnSequences: (number | undefined)[] = []
+  const batch: { sequence: number; turnSequence?: number }[] = []
   let collected = { input: '', bytes: 0, count: 0 }
-  for (const entry of pending) {
-    const line = await readRecord(host, entry)
-    const turnSequence = pendingRecordTurn(line, entry.sequence)
+  for (let sequence = frontier.acknowledged + 1; sequence < frontier.next; sequence++) {
+    const line = await readRecord(host, target.folder, sequence)
+    const turnSequence = pendingRecordTurn(line, sequence)
     const next = appendBatch(collected, line)
     if (!next) break
     collected = next
-    batch.push(entry)
-    turnSequences.push(turnSequence)
+    batch.push({ sequence, turnSequence })
     if (collected.bytes >= 2_000_000) break
   }
   const result = await threadAppend(host, target, collected.input)
-  const { count, fenced } = acknowledgedPrefix(result.stdout, target.thread,
-    batch.map((entry, index) => ({ sequence: entry.sequence, turnSequence: turnSequences[index] })))
+  const { count, fenced } = acknowledgedPrefix(result.stdout, target.thread, batch)
   const failure = result.exitCode !== 0 ? appendFailure(result.stdout, result.stderr, result.exitCode)
     : count !== batch.length ? new DeltaCommandError('invalid_acknowledgment', 'the append acknowledgment did not match the records sent')
       : undefined
@@ -591,7 +593,7 @@ export async function drain(host: Host, session: string): Promise<void> {
   if (drainTask) {
     await drainTask
     if (activation.session !== session || isPaused(stateFor(session))) return
-    if ((await serial(() => load(host, session))).pending.length) return drain(host, session)
+    if (pendingCount(await serial(() => load(host, session)))) return drain(host, session)
     return
   }
   const task = drainPending(host, session).then(async (delivered) => {
@@ -802,7 +804,10 @@ export async function startTurn(host: Host, e: HookEvent<'turn.start'>, next: Ho
     // unavailable stop it. Any other verification pause still does.
     const offline = recordsOffline(session, runtime.binding)
     const blockingPause = offline ? runtime.pauses.has('verification') : isPaused(runtime)
-    const observationDown = !offline && !activationIncomplete(runtime) &&
+    // A prompt sent while recording was paused passes without waiting for the watcher, and its turn
+    // can start as recording resumes, as when a claim is confirmed. The watcher that activation
+    // starts is not down, only not up yet: the turn records, and delivers once it is.
+    const observationDown = !offline && !activationIncomplete(runtime) && !activating(session) &&
       !liveFor(session)
     if (blockingPause || runtime.captureFailure || observationDown)
       await loseExecution(host, session, runtime.nativeTurns.get(e.turnId)!, 'Delta observation or capture is unavailable')

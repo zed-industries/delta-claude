@@ -7,13 +7,14 @@ import {
   clearDoneNotice, finishProgress, reportedProgress, stopBandTimers, syncSpinner
 } from '../band/band'
 import { reconnectDelay } from '../cli/command-outcomes'
-import { conversationText, type Ledger, RemoteView } from './conversation'
-import { drain, loseExecution, observeTurn, pauseForCheckout, recordsOffline } from '../recording/delivery'
+import { conversationText, RemoteView } from './conversation'
+import { sessionLedger } from './ledger'
+import { drain, loseExecution, observeTurn, pauseForCheckout, recordsOffline, scheduleOutboxCleanup } from '../recording/delivery'
 import { threadStatus, threadWatch, watchEvents } from '../cli/delta-cli'
 import { refreshMounts } from '../sharing/join'
 import { PresenceTracker } from './presence'
 import {
-  activation, type Binding, boundDirectory, ledgerKey, load, pauseCheckout, producerOf, recoveryAdvice, report,
+  activation, type Binding, boundDirectory, load, pauseCheckout, producerOf, recoveryAdvice, report,
   requests, resumeCheckout, save, serial, sessions, stateFor,
 } from '../core/session-state'
 import type { Host } from '../core/host'
@@ -264,13 +265,11 @@ export async function startConversation(host: Host, session: string): Promise<Th
   try {
     await stopping
     if (!ownsStartup()) throw new Error('Thread watcher startup was cancelled')
-    // This plugin alone writes the ledger; its thread and items are checked before it is used.
-    const saved = await host.store.get(ledgerKey(session)) as Ledger | undefined
+    const ledger = await sessionLedger(host, session, thread)
     if (!ownsStartup()) throw new Error('Thread watcher startup was cancelled')
-    const resumed = saved?.thread === thread && saved.items !== null && typeof saved.items === 'object'
     // Only a Claude-native fork has a copy of its parent's transcript. Joining starts a fresh session.
     const inheritsFrom = stateFor(session).binding?.forkedFrom
-    feed.view = new RemoteView(thread, resumed ? saved : { thread, items: {} }, undefined, inheritsFrom)
+    feed.view = new RemoteView(thread, ledger, undefined, inheritsFrom)
     launched = true
     void consumeConversation(host, session, revision, cancel.signal, readiness).catch((error) => {
       if (!ownsStartup()) return
@@ -363,6 +362,8 @@ async function consumeConversation(
           const current = await load(host, session)
           if (!ownsConnection()) return
           validateThreadFrontier(status, current)
+          // What earlier acknowledgments left gathering goes only now that Delta is known to hold it.
+          scheduleOutboxCleanup(host, current)
           if (current.joined) {
             // Access only: a worktree changed while disconnected is reconciled by its `worktrees`
             // event, and every prompt and delivery checks each mount.

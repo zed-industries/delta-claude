@@ -9,6 +9,14 @@ export function pathKey(path: string, ...counterparts: string[]): string {
 }
 
 /**
+ * `id` as part of a file name. Letters, digits, `_` and `-` stand as they are, and anything else
+ * becomes `%` and its four-digit code, so two IDs never share a name.
+ */
+export function fileNameOf(id: string): string {
+  return id.replace(/[^A-Za-z0-9_-]/g, (unit) => `%${unit.charCodeAt(0).toString(16).padStart(4, '0')}`)
+}
+
+/**
  * An explicitly Windows counterpart disambiguates slash-led mixed UNC spellings.
  * This contextual comparison is not transitive; do not use it to deduplicate or persist path keys.
  */

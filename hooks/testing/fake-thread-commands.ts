@@ -4,7 +4,7 @@ import type { AgentInfo, ApiMessage, On, ProcessRunResult, ToolCallResult } from
 import type { ThreadState, ThreadUser, WatchChild, WatchComment, WatchItem } from '../cli/thread-commands'
 import { cliErrorCodes, cliFixture } from './cli-fixtures'
 import { MINIMUM_CLAUDE_VERSION } from '../core/compatibility'
-import { samePath } from '../core/paths'
+import { fileNameOf, samePath } from '../core/paths'
 import { transcriptCandidate } from '../core/transcript'
 import { showAnswer } from '../watch/row-delivery'
 
@@ -105,7 +105,79 @@ function fixturePath(path: string): string {
   return path.replace(/\\/g, '/').replace(/^[a-z]:/i, '')
 }
 
+/**
+ * How long `settle` gives the plugin to digest what it read of the conversation, in real
+ * milliseconds. One digest takes about 0.2 ms here, and finding where a pause began takes one per
+ * reply.
+ *
+ * A timed wait is the only one there is. The plugin computes a digest with `crypto.subtle`, off the
+ * engine, so while it waits on one it makes no call this fake could count. The kit loads the plugin as
+ * a module instance of its own, so the fake cannot read a count the plugin keeps, and `crypto.subtle`
+ * is frozen here, so the fake cannot wrap it to keep one.
+ */
+const DIGEST_WAIT_MS = 3
+
+/** The runtime's real timer, which the types the plugin is checked against leave out. */
+declare function setTimeout(run: () => void, ms: number): unknown
+
+/** The store key an earlier version of the plugin kept the state file at `path` under, if it is one. */
+function stateKey(path: string): string | undefined {
+  const match = /\/delta-plugin\/sessions\/([^/]+)\/(?:(binding|ledger-[^/]+-\d+)|children\/([^/]+?))(?:\.tmp)?$/.exec(path.replace(/\\/g, '/'))
+  if (!match) return
+  if (match[2]?.startsWith('ledger')) return `appended:${match[1]}`
+  return match[3] === undefined ? `session:${match[1]}` : `child:${match[1]}:${match[3]}`
+}
+
+/** The records after `acknowledged` and before `next` in the outbox folder `folder`, each with its files in order. */
+function stagedRecords(files: Map<string, string>, folder: string, binding: { next: number; acknowledged: number }) {
+  const staged: { sequence: number; files: string[] }[] = []
+  for (let sequence = binding.acknowledged + 1; sequence < binding.next; sequence++) {
+    const chunks: string[] = []
+    while (files.has(`${CONFIG}/delta-plugin/outbox/${folder}/${sequence}-${chunks.length}.json`))
+      chunks.push(`${CONFIG}/delta-plugin/outbox/${folder}/${sequence}-${chunks.length}.json`)
+    staged.push({ sequence, files: chunks })
+  }
+  return staged
+}
+
+/** The state saved in the file at `path`, as `core/state-file.ts` writes it. */
+function savedState(files: Map<string, string>, path: string): unknown {
+  const text = files.get(path)
+  return text === undefined ? undefined : JSON.parse(text)
+}
+
+/** The ledger saved in the session folder `folder`: its thread, as the file is named, and each item's last line. */
+function savedLedger(files: Map<string, string>, folder: string): unknown {
+  const segments = new Map<number, string>()
+  let thread = ''
+  for (const [path, text] of files) {
+    const [, name, segment] = /^ledger-(.+)-(\d+)$/.exec(path.startsWith(folder) ? path.slice(folder.length) : '') ?? []
+    if (name === undefined) continue
+    thread = name
+    segments.set(Number(segment), text)
+  }
+  if (!segments.size) return
+
+  const items: Record<string, string> = {}
+  for (const segment of [...segments.keys()].sort((left, right) => left - right)) {
+    for (const line of segments.get(segment)!.split('\n').slice(0, -1)) {
+      const [id = '', shown = ''] = line.split('\t')
+      if (shown) items[id] = shown
+      else delete items[id]
+    }
+  }
+  return { thread, items }
+}
+
 /** Apply the same host-path translation to test setup, assertions, and filesystem hooks. */
+/** A map keyed by path, which test setup and the engine's calls spell differently on Windows. */
+class FixtureMap<Value> extends Map<string, Value> {
+  override set(path: string, value: Value): this { return super.set(fixturePath(path), value) }
+  override get(path: string): Value | undefined { return super.get(fixturePath(path)) }
+  override has(path: string): boolean { return super.has(fixturePath(path)) }
+  override delete(path: string): boolean { return super.delete(fixturePath(path)) }
+}
+
 class FixtureFiles extends Map<string, string> {
   override set(path: string, text: string): this { return super.set(fixturePath(path), text) }
   override get(path: string): string | undefined { return super.get(fixturePath(path)) }
@@ -292,7 +364,7 @@ export function expectNoSetupCommands(fake: ReturnType<typeof fakeThreads>, sinc
 }
 
 export function expectStagedRecords(fake: ReturnType<typeof fakeThreads>, sequences: number[]) {
-  const { pending } = fake.store.get(`session:${fake.session}`) as {
+  const { pending } = fake.binding() as {
     pending: { sequence: number, files: string[] }[]
   }
   expect(pending.map((entry) => entry.sequence)).toEqual(sequences)
@@ -302,18 +374,16 @@ export function expectStagedRecords(fake: ReturnType<typeof fakeThreads>, sequen
 export async function seedPending(
   fake: ReturnType<typeof fakeThreads>, records: (Record<string, unknown> | string)[], execution?: Record<string, unknown>,
 ) {
-  const binding = fake.store.get(`session:${fake.session}`) as any
+  const binding = fake.binding()
   const pending = []
   for (const [index, record] of records.entries()) {
     const sequence = index + 1
     const line = (typeof record === 'string' ? record : JSON.stringify(record)) + '\n'
     const file = `${CONFIG}/delta-plugin/outbox/${fake.session}/${sequence}-0.json`
-    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(line))
-    const digest = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
     fake.files.set(file, line)
-    pending.push({ sequence, files: [file], digest })
+    pending.push({ sequence, files: [file] })
   }
-  fake.store.set(`session:${fake.session}`, { ...binding, next: records.length + 1, pending, execution })
+  fake.setBinding(fake.session, { ...binding, next: records.length + 1, pending, execution })
 }
 
 export function expectOfferedItems(fake: ReturnType<typeof fakeThreads>, ids: string[]) {
@@ -354,6 +424,12 @@ export function fakeThreads(hostOn: On, options: {
    * when the plugin has gone quiet.
    */
   let activity = 0
+  /**
+   * Whether the plugin read the conversation since `settle` last gave its digests time to finish. It
+   * digests Claude's replies to find where a pause began, and `settle` waits for that: one that
+   * returned meanwhile would call the plugin quiet in the middle of a catch-up.
+   */
+  let digesting = false
   // The kit's `On` is overloaded per event, which a forwarding wrapper cannot spell; `any` stays in this fake.
   const on = ((event: any, ...rest: any[]) => {
     const handler = rest.pop()
@@ -372,6 +448,19 @@ export function fakeThreads(hostOn: On, options: {
       }
     return (hostOn as any)(event, ...rest, counted)
   }) as On
+  /**
+   * Answer an engine call that came after the oldest Claude Code the plugin supports. That version's
+   * kit refuses a test that answers a call it lacks, so there the call is left unanswered and the
+   * plugin's use of it throws, as it does in that version of Claude Code.
+   *
+   * The kit does not say its version or which calls it has. What it shows is the events a test can
+   * raise, so `arrivedWith` names a session event that the kit gained no later than the call:
+   * `load` came in 2.1.333 with `fs.rename` and `fs.remove`, and `stop` was there by 2.1.332, as
+   * `session.info` was. Neither is in 2.1.303.
+   */
+  const onNewer = (event: string, arrivedWith: 'load' | 'stop', handler: (...args: any[]) => unknown) => {
+    if (arrivedWith in ((engine as any)?.session ?? {})) (on as any)(event, handler)
+  }
   /** Waiters for `waitForLog`; the `ui.log` hook answers them as matching lines arrive. */
   const logWaiters: { start: number; match: (log: string) => boolean; resolve: (log: string) => void }[] = []
   /** Waiters for a share link, which the plugin writes only to the debug log. */
@@ -425,6 +514,8 @@ export function fakeThreads(hostOn: On, options: {
     endSession: undefined as ((session: string) => Promise<unknown>) | undefined,
     clock: mock.clock(on) as MockClock,
     store: new Map<string, unknown>(),
+    /** The Claude processes running on the machine; the first is the one the plugin runs in. */
+    processes: [{ pid: 4242, started: 'Mon Jan  1 00:00:00 2024' }],
     storeKeysError: undefined as string | undefined,
     files: new FixtureFiles(),
     commands: [] as string[][],
@@ -507,6 +598,16 @@ export function fakeThreads(hostOn: On, options: {
     links: new Map<string, string>(),
     /** Links whose target is gone, as a fork's is once its mount went with a session that did not end. */
     danglingLinks: new Set<string>(),
+    /** Where Claude says this session's transcript is; undefined is its usual place under `projects`. */
+    transcriptPath: undefined as string | undefined,
+    /** Whether this kit lets the fake answer `$.session.info`, which says where the transcript is. */
+    saysTranscriptPath: 'stop' in ((testEngine as any)?.session ?? {}),
+    /** Folders that can't be listed, as one that is missing or unreadable. */
+    unlistable: new Set<string>(),
+    /** Claude Code's `cleanupPeriodDays` setting; undefined is unset. */
+    cleanupPeriodDays: undefined as number | undefined,
+    /** When each file was last written, for those a test gives a time; the rest say 0. */
+    modified: new FixtureMap<number>(),
     /** The `mv`, `ln`, and link `rm` commands the plugin ran, in order. */
     linkCommands: [] as string[],
     /** Directories that exist besides the files, such as a git worktree Claude made for a subagent. */
@@ -636,16 +737,28 @@ export function fakeThreads(hostOn: On, options: {
     producer: undefined as string | undefined,
     /** What `git rev-parse --git-common-dir` reports, shared by worktrees. */
     gitCommonDir: `${CHECKOUT}/.git`,
+    /** Fails a store write, and a save of a session's or a subagent's state file. */
     failStoreSet: false as boolean | (() => boolean),
+    /** Refuses every store delete, as a store another process holds locked does. */
+    failStoreDelete: false,
+    /** Runs after each key the plugin sets, as another process acting at that moment. */
+    afterStoreSet: undefined as ((key: string) => void) | undefined,
+    /** Whether the store is at its size cap, where it refuses a write and still takes a delete. */
+    storeFull: undefined as (() => boolean) | undefined,
     failRemoval: false,
+    /** How many times the plugin ran a command to remove outbox files. */
+    removals: 0,
     /** Holds listing the outbox, as a blocked collector sees it; other folders list at once. */
     holdOutboxListing: undefined as Promise<void> | undefined,
+    /** Holds the plugin's next read of the main conversation until it resolves, then clears. */
+    holdConversationRead: undefined as Promise<void> | undefined,
     /** Pauses `process.run` for the named operations, so a test can read the band mid-step. */
     holdRun: undefined as ((operation: string | undefined) => Promise<void> | undefined) | undefined,
     /** Pauses the initial API export, between its fetch and its staging. */
     holdExport: undefined as Promise<void> | undefined,
     /** Pauses a native session command, such as join's `/clear` and `/cd`. */
     holdSessionCommand: undefined as ((command: string) => Promise<void> | undefined) | undefined,
+    /** Pauses a store read, and a read of a session's or a subagent's state file, named by the key it had in the store. */
     holdStoreGet: undefined as ((key: string) => Promise<void> | undefined) | undefined,
     holdTool: undefined as Promise<void> | undefined,
     holdAppend: undefined as Promise<void> | undefined,
@@ -729,6 +842,47 @@ export function fakeThreads(hostOn: On, options: {
         record.update?.sessionUpdate === 'state_update' && record.update.state === 'idle' ? [record.turnSequence] : [])
     },
     delta(): string[][] { return fake.commands.filter((argv) => argv[0] === '/selected/delta') },
+    /**
+     * The binding the plugin last saved for `session`: what its state file holds, or what an
+     * earlier version of the plugin left in the store.
+     *
+     * It is given a `pending` the plugin does not save: the records staged after the last one Delta
+     * acknowledged, each with the outbox files that hold it, as an earlier version listed them.
+     */
+    binding(session?: string): any {
+      session ??= fake.session
+      const folder = `${CONFIG}/delta-plugin/sessions/${session}`
+      const saved: any = savedState(fake.files, `${folder}/binding`) ?? fake.store.get(`session:${session}`)
+      if (!saved) return saved
+      // A session that continues the conversation marks it in a file beside the binding.
+      const continuedIn = fake.files.get(`${folder}/continued-in`)?.trim()
+      const pending = saved.pending ?? stagedRecords(fake.files, saved.producer ?? session, saved)
+      return { ...saved, pending, ...continuedIn ? { continuedIn } : {} }
+    },
+    /** What the state file `name` in `session`'s folder holds. */
+    saved(session: string, name: string): any {
+      return savedState(fake.files, `${CONFIG}/delta-plugin/sessions/${session}/${name}`)
+    },
+    /** The record the plugin last saved of the remote items added to `session`'s transcript. */
+    ledger(session?: string): any {
+      session ??= fake.session
+      return savedLedger(fake.files, `${CONFIG}/delta-plugin/sessions/${session}/`) ?? fake.store.get(`appended:${session}`)
+    },
+    /** The state the plugin last saved for a recorded subagent of `session`. */
+    childBinding(agentId: string, session?: string): any {
+      session ??= fake.session
+      return savedState(fake.files, `${CONFIG}/delta-plugin/sessions/${session}/children/${fileNameOf(agentId)}`) ??
+        fake.store.get(`child:${session}:${agentId}`)
+    },
+    /** Replace `session`'s saved binding, as a session an earlier version of the plugin saved has it. */
+    setBinding(session: string, binding: unknown) {
+      fake.deleteBinding(session)
+      fake.store.set(`session:${session}`, binding)
+    },
+    deleteBinding(session: string) {
+      fake.files.delete(`${CONFIG}/delta-plugin/sessions/${session}/binding`)
+      fake.store.delete(`session:${session}`)
+    },
     operations(): (string | undefined)[] {
       return fake.delta().map((argv) => {
         const parsed = cliArguments(argv)
@@ -853,12 +1007,25 @@ export function fakeThreads(hostOn: On, options: {
       do {
         before = activity
         await fake.clock.settle()
+        // A digest is computed off the engine, where neither the clock nor this fake sees it.
+        if (activity === before && digesting) {
+          digesting = false
+          await new Promise<void>((resolve) => { setTimeout(resolve, DIGEST_WAIT_MS) })
+          activity++
+        }
       } while (activity !== before)
     },
     /** Move the clock `ms` on, then settle until the plugin has gone quiet, as `settle` does. */
     async advance(ms: number) {
       await fake.clock.advance(ms)
       await fake.settle()
+    },
+    /** Advance the clock `stepMs` at a time until `done`, for work that waits between its own steps. */
+    async advanceUntil(done: () => boolean, stepMs: number) {
+      for (let steps = 0; !done(); steps++) {
+        if (steps > 5000) throw new Error('the plugin never got there, however far the clock advanced')
+        await fake.advance(stepMs)
+      }
     },
     /** Resolves with the first log at or after `start` that `match` accepts, now or later. */
     waitForLog(start: number, match: (log: string) => boolean): Promise<string> {
@@ -896,15 +1063,25 @@ export function fakeThreads(hostOn: On, options: {
   on('store.set', ($, e) => {
     if (typeof fake.failStoreSet === 'function' ? fake.failStoreSet() : fake.failStoreSet)
       throw new Error('store unavailable')
+    if (fake.storeFull?.()) throw new Error('$.store.set: the store would be 4473033 characters, over the 4194304 limit')
     fake.store.set(e.key, e.value)
+    fake.afterStoreSet?.(e.key)
     return { value: undefined }
   })
-  on('store.delete', ($, e) => { fake.store.delete(e.key); return { value: undefined } })
+  on('store.delete', ($, e) => {
+    if (fake.failStoreDelete) throw new Error('store unavailable')
+    fake.store.delete(e.key)
+    return { value: undefined }
+  })
+  // The engine picks a key out of the settings the hook answers with.
+  // The kit hands the plugin the one setting it asked for where Claude Code does, and all of them before that.
+  on('settings.read', () => ({ value: fake.cleanupPeriodDays === undefined ? {} : { cleanupPeriodDays: fake.cleanupPeriodDays } }))
   on('store.keys', () => fake.storeKeysError ? { deny: fake.storeKeysError } : { value: [...fake.store.keys()] })
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.attach', ($, e) => ({ clientId: e.clientId }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => ({ value: fake.session }))
+  onNewer('session.info', 'stop', () => ({ value: { transcriptPath: fake.transcriptPath ?? `${CONFIG}/projects/project/${fake.session}.jsonl` } }) as any)
   on('session.cwd', () => ({ value: fake.cwd }))
   on('session.turns', () => ({ value: fake.turns }))
   on('session.root', () => ({ value: fake.root ?? fake.cwd }))
@@ -961,6 +1138,12 @@ export function fakeThreads(hostOn: On, options: {
     return {}
   })
   on('session.messages', async ($, e) => {
+    digesting = true
+    const hold = e.agentId === undefined ? fake.holdConversationRead : undefined
+    if (hold) {
+      fake.holdConversationRead = undefined
+      await hold
+    }
     if (e.agentId !== undefined && fake.unreadableAgents.has(e.agentId))
       return { value: { deny: `cannot read agent ${e.agentId}` } } as never
     if (e.agentId !== undefined)
@@ -1079,18 +1262,49 @@ export function fakeThreads(hostOn: On, options: {
     if (fake.holdTool) await fake.holdTool
     return fake.toolResult
   })
+  const removeFile = (named: string) => {
+    const path = fixturePath(named)
+    const sequence = Number(/\/([0-9]+)-[0-9]+\.json$/.exec(path)?.[1])
+    // A session whose binding is gone stopped recording and owns no records, so its outbox may go.
+    const owner = /\/outbox\/([^/]+)\//.exec(path)?.[1]
+    const abandoned = owner !== undefined && fake.binding(owner) === undefined
+    if (path.includes('/outbox/') && !(sequence < fake.server.next) && !abandoned) fake.violations.push(`deleted an unsynchronized record: ${path}`)
+    fake.files.delete(path)
+  }
   on('fs.write', ($, e) => {
     if (fake.failWrite) throw new Error('disk full')
+    if (stateKey(e.path) && (typeof fake.failStoreSet === 'function' ? fake.failStoreSet() : fake.failStoreSet))
+      throw new Error('store unavailable')
     fake.files.set(e.path, e.text)
     return { value: undefined }
   })
-  on('fs.read', ($, e) => {
+  on('fs.read', async ($, e) => {
+    const state = stateKey(e.path)
+    const hold = state === undefined ? undefined : fake.holdStoreGet?.(state)
+    if (hold) await hold
     if (e.path.replace(/\\/g, '/').endsWith('/.claude-plugin/plugin.json'))
       fake.pluginRoot = e.path.slice(0, -'/.claude-plugin/plugin.json'.length)
     const value = fake.files.get(e.path) ??
       (e.path.replace(/\\/g, '/').endsWith('/.claude-plugin/plugin.json') ? JSON.stringify({ name: 'delta', version: fake.pluginVersion }) : undefined)
+    // A state file not yet saved is an ordinary miss, which the engine refuses; any other is a test's mistake.
+    if (value === undefined && fixturePath(e.path).includes('/delta-plugin/sessions/')) return { deny: `ENOENT: no such file or directory, open '${e.path}'` }
     if (value === undefined) throw new Error(`Missing fixture file: ${e.path}`)
     return { value }
+  })
+  onNewer('fs.rename', 'load', ($: unknown, e: { from: string; to: string }) => {
+    const text = fake.files.get(e.from)
+    if (text === undefined) throw new Error(`ENOENT: ${e.from}`)
+    fake.files.set(e.to, text)
+    fake.files.delete(e.from)
+    return { value: undefined }
+  })
+  onNewer('fs.remove', 'load', ($: unknown, e: { path: string }) => {
+    if ([...fake.files.keys()].some((path) => path.startsWith(`${fixturePath(e.path)}/`))) throw new Error(`ENOTEMPTY: ${e.path}`)
+    if (!fake.files.has(e.path)) return { value: undefined }
+    fake.removals++
+    if (fake.failRemoval) throw new Error('removal denied')
+    removeFile(e.path)
+    return { value: undefined }
   })
   on('fs.stat', ($, e) => {
     // Claude's `fs.stat` answers for a link that leads nowhere rather than rejecting.
@@ -1099,13 +1313,14 @@ export function fakeThreads(hostOn: On, options: {
     if (fake.worktreeDirectories.has(e.path)) return { value: { kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false } }
     const text = fake.files.get(e.path)
     if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
-    return { value: { kind: 'file' as const, size: new TextEncoder().encode(text).byteLength, mtimeMs: 0, isLink: false } }
+    return { value: { kind: 'file' as const, size: new TextEncoder().encode(text).byteLength, mtimeMs: fake.modified.get(e.path) ?? 0, isLink: false } }
   })
   on('fs.exists', ($, e) => ({ value: fake.links.has(e.path) || fake.worktreeDirectories.has(e.path) ||
     [...fake.files.keys()].some((path) => path === fixturePath(e.path) || path.startsWith(`${fixturePath(e.path)}/`)) }))
   on('fs.list', async ($, e) => {
     fake.listed.push(e.path)
-    if (fake.holdOutboxListing && e.path.includes('/delta-plugin/outbox')) await fake.holdOutboxListing
+    if (fake.unlistable.has(fixturePath(e.path))) throw new Error(`ENOENT: ${e.path}`)
+    if (fake.holdOutboxListing && fixturePath(e.path).includes('/delta-plugin/outbox')) await fake.holdOutboxListing
     const prefix = `${fixturePath(e.path)}/`
     const below = [...fake.files.keys()].filter((path) => path.startsWith(prefix)).map((path) => path.slice(prefix.length))
     // A file deeper down makes a folder here, listed once.
@@ -1114,7 +1329,8 @@ export function fakeThreads(hostOn: On, options: {
     const within = (paths: Iterable<string>) => [...paths].filter((path) => path.startsWith(prefix) && !path.slice(prefix.length).includes('/'))
       .map((path) => path.slice(prefix.length))
     return { value: [
-      ...below.filter((name) => !name.includes('/')).map((name) => ({ name, kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })),
+      ...below.filter((name) => !name.includes('/'))
+        .map((name) => ({ name, kind: 'file' as const, size: 1, mtimeMs: fake.modified.get(`${prefix}${name}`) ?? 0, isLink: false })),
       ...folders.map((name) => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })),
       ...within(fake.worktreeDirectories.keys()).map((name) => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })),
       ...within(fake.links.keys()).map((name) => ({ name, kind: 'other' as const, size: 0, mtimeMs: 0, isLink: true })),
@@ -1202,6 +1418,10 @@ export function fakeThreads(hostOn: On, options: {
     // Discovery asks a CLI found on PATH whether it is Delta before selecting it.
     if (argv[0] === WINDOWS_DELTA && argv.slice(1).join(' ') === '--json thread contract')
       return output(JSON.stringify(cliFixture('contract', {})))
+    // The plugin reads its own Claude process, then asks which of a session's claimants still run.
+    if (argv[0] === 'sh' && argv[2]?.includes('ps -o pid=,lstart='))
+      return output(fake.processes.filter((process) => argv[4] === undefined || argv[4].split(',').includes(String(process.pid)))
+        .slice(0, argv[4] === undefined ? 1 : undefined).map((process) => `${process.pid} ${process.started}\n`).join(''))
     if (argv[0] === 'sh') {
       const discovery = !argv[2]?.includes('--non-interactive')
       if (discovery && e.init?.timeoutMs === 5_000) fake.updateDiscoveries++
@@ -1274,6 +1494,14 @@ export function fakeThreads(hostOn: On, options: {
       if (contractHold) await contractHold
       return answer
     }
+    // How a file is replaced before Claude Code 2.1.333: no command of Delta's to record.
+    const moved = argv[0] === 'mv' && argv[1] === '-f' ? argv.slice(3)
+      : argv[0] === 'powershell.exe' && argv.at(-1)!.includes('::Move') ? JSON.parse((e as any).init.stdin) as string[] : undefined
+    if (moved) {
+      fake.files.set(moved[1]!, fake.files.get(moved[0]!)!)
+      fake.files.delete(moved[0]!)
+      return output('')
+    }
     fake.commands.push(argv)
     if (argv[0] === '/selected/delta' && argv[1] === 'org')
       return { value: fake.organizationResult }
@@ -1297,6 +1525,17 @@ export function fakeThreads(hostOn: On, options: {
       return output('')
     }
     // Moving Claude's worktree aside and linking its path to a fork, as a subagent's own definition isolates it.
+    // How files and folders are removed on Windows before Claude Code 2.1.333.
+    if (argv[0] === 'powershell.exe' && argv.at(-1)!.includes('::Delete')) {
+      fake.removals++
+      if (fake.failRemoval) return output('', 1, 'removal denied')
+      for (const named of JSON.parse((e as any).init.stdin) as string[]) {
+        for (const path of [...fake.files.keys()]) {
+          if (path === fixturePath(named) || path.startsWith(`${fixturePath(named)}/`)) removeFile(path)
+        }
+      }
+      return output('')
+    }
     if (argv[0] === 'mv' || argv[0] === 'ln' || (argv[0] === 'rm' && fake.links.has(argv[2]!))) {
       fake.linkCommands.push(argv.join(' '))
       if (argv[0] === 'ln') fake.links.set(argv[4]!, argv[3]!)
@@ -1308,15 +1547,12 @@ export function fakeThreads(hostOn: On, options: {
       return output('')
     }
     if (argv[0] === 'rm') {
+      fake.removals++
       if (fake.failRemoval) return output('', 1, 'removal denied')
-      for (const path of argv.slice(3)) {
-        const sequence = Number(/\/([0-9]+)-[0-9]+\.json$/.exec(path)?.[1])
-        // A session whose binding is gone stopped recording and owns no records, so its outbox may go.
-        const owner = /\/outbox\/([^/]+)\//.exec(path)?.[1]
-        const abandoned = owner !== undefined && !fake.store.has(`session:${owner}`)
-        if (path.includes('/outbox/') && !(sequence < fake.server.next) && !abandoned) fake.violations.push(`deleted an unsynchronized record: ${path}`)
-        fake.files.delete(path)
-      }
+      // `-rf` names folders, and removes every file below each.
+      const removed = argv[1] !== '-rf' ? argv.slice(3) : argv.slice(3).flatMap((folder) =>
+        [...fake.files.keys()].filter((path) => path.startsWith(`${folder}/`)))
+      for (const path of removed) removeFile(path)
       return output('')
     }
     const runHold = await fake.holdRun?.(parsed?.positionals[0] === 'worktree' && operation === 'create'

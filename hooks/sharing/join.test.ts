@@ -35,7 +35,7 @@ describe('joining', () => {
     await $.session.start(sessionStart)
     await $.command.run({ ...shareCommand, args: `join ${link(fake)}` })
     await finishJoin(fake)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ joined: true, snapshot: true, directory })
+    expect(fake.binding()).toMatchObject({ joined: true, snapshot: true, directory })
     fake.cwd = `${directory}\\src`
     expect((await $.prompt.submit(prompt('inside the checkout'))).drop).toBeUndefined()
     fake.cwd = `${directory}-other`
@@ -71,7 +71,7 @@ describe('joining', () => {
     fake.commandFault = undefined
     await fake.advance(2000)
     expect(fake.session).not.toBe(previousSession)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ thread: fake.threadId, joined: true })
+    expect(fake.binding()).toMatchObject({ thread: fake.threadId, joined: true })
     await $.session.end(sessionEnd(fake.session))
   })
 
@@ -92,7 +92,7 @@ describe('joining', () => {
     expect(await bandText($)).toContain('Waiting for Delta')
     fake.commandFault = undefined
     await fake.advance(2000)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ thread: fake.threadId, joined: true })
+    expect(fake.binding()).toMatchObject({ thread: fake.threadId, joined: true })
     expect(fake.logs.join('\n')).not.toContain('Delta join failed')
     await $.session.end(sessionEnd(fake.session))
   })
@@ -122,7 +122,7 @@ describe('joining', () => {
     fake.surfaces = [surface]
     const previousSession = fake.session
     const old = { session: previousSession, snapshot: false, next: 1, pending: [] }
-    fake.store.set(`session:${previousSession}`, old)
+    fake.setBinding(previousSession, old)
     fake.files.set(`${CHECKOUT}/precious.txt`, 'untouched')
     fake.upsert(remoteItem('A remote fact'))
     await $.session.start({ ...sessionStart, surface })
@@ -138,7 +138,7 @@ describe('joining', () => {
     expect(fake.authCalls.map((argv) => argv.slice(2))).toEqual([
       ['auth', 'status'], ['auth', 'login', '--no-wait'], ['auth', 'wait', 'join-login'],
     ])
-    const binding = fake.store.get(`session:${fake.session}`) as any
+    const binding = fake.binding() as any
     expect(fake.session).not.toBe(previousSession)
     expect(await bandText($)).toContain(LIVE)
     expect(fake.sessionCommands).toEqual([{ command: 'clear', args: '' }, { command: 'cd', args: `${MOUNTS}/${fake.session}/delta` }])
@@ -163,7 +163,7 @@ describe('joining', () => {
     expect(fake.server.mount).toEqual({ thread: fake.threadId, directory: CHECKOUT, reference: REFERENCE })
     expect(fake.files.get(`${CHECKOUT}/precious.txt`)).toBe('untouched')
     // The previous session is left as it was, apart from the end marker bounded cleanup reads.
-    expect(fake.store.get(`session:${previousSession}`)).toEqual({ ...old, endedAt: expect.any(Number) })
+    expect(fake.binding(previousSession)).toEqual({ ...old, acknowledged: 0, endedAt: expect.any(Number) })
     expect(fake.exports).toBe(0)
     expect(fake.records()).toEqual([])
     expect(fake.entered).toEqual([])
@@ -189,7 +189,7 @@ describe('joining', () => {
     await finishJoin(fake)
     await fake.settle()
     expect(fake.session).not.toBe(previous)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ joined: true, snapshot: true })
+    expect(fake.binding()).toMatchObject({ joined: true, snapshot: true })
     // The checkout runs as a --plugin-dir copy, which the resumed session must load to find its binding.
     expect(fake.backgroundRuns).toEqual([['claude', '--bg', '--plugin-dir', expect.any(String), '--resume', previous]])
     await $.session.end(sessionEnd(fake.session))
@@ -202,7 +202,7 @@ describe('joining', () => {
     await $.command.run({ ...shareCommand, args: `join ${link(fake)}` })
     await finishJoin(fake)
     expect(fake.session).not.toBe(previous)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ joined: true, snapshot: true })
+    expect(fake.binding()).toMatchObject({ joined: true, snapshot: true })
     // The `/clear` ended the session that negotiated the contract; the fresh one uses its version.
     expect(fake.watches.map((watch) => watch.argv.includes('--participate'))).toEqual([true])
     expect((await $.prompt.submit(prompt('recorded'))).drop).toBeUndefined()
@@ -239,7 +239,7 @@ describe('joining', () => {
     const offer = await offerFromDesktopTab($, fake)
     await startFromLink($, fake, offer.checkout)
     // Claude delivers the first prompt once session.start returns, so the join is done by then.
-    expect(fake.store.get('session:opened-from-link')).toMatchObject({
+    expect(fake.binding('opened-from-link')).toMatchObject({
       joined: true, snapshot: true, owner: offer.owner, directory: offer.checkout, locator: link(fake),
     })
     // The requested offer reports one join. The automatic takeover reuses its mount without reporting another.
@@ -342,7 +342,7 @@ describe('joining', () => {
     const offer = await offerFromDesktopTab($, fake)
     expect(fake.opened).toEqual([newSessionLink(offer.checkout, HANDOFF_PROMPT)])
     await startFromLink($, fake, offer.checkout)
-    expect(fake.store.get('session:opened-from-link')).toMatchObject({ joined: true, directory: offer.checkout })
+    expect(fake.binding('opened-from-link')).toMatchObject({ joined: true, directory: offer.checkout })
     expect(fake.sessionCommands).toEqual([])
     expect(fake.logs.join('\n')).toContain(`/add-dir ${MOUNTS}/${offer.owner}/zed`)
     expect((await $.prompt.submit(prompt(HANDOFF_PROMPT))).drop).toBeUndefined()
@@ -361,7 +361,7 @@ describe('joining', () => {
     expect(fake.logs.join('\n')).toContain(`The "zed" worktree was added to this thread. Claude Code Desktop doesn't let Delta add it to this session. To work in it here too, run:\n/add-dir ${zed}`)
     expect(fake.sessionCommands).toEqual([])
     expect(fake.cwd).toBe(offer.checkout)
-    expect(fake.store.get('session:opened-from-link')).toMatchObject({ directory: offer.checkout })
+    expect(fake.binding('opened-from-link')).toMatchObject({ directory: offer.checkout })
     expect((await $.prompt.submit(prompt(HANDOFF_PROMPT))).drop).toBeUndefined()
     await $.session.end({ ...sessionEnd(fake.session), reason: 'prompt_input_exit' })
     // Claude forgets added directories with the session, so a resume asks again.
@@ -421,7 +421,7 @@ describe('joining', () => {
     expect(refusal).not.toContain('retry /delta-share')
     expect(refusal).not.toContain('saved records')
     expect(fake.operations().slice(commands).filter((operation) => ['create', 'attach', 'share'].includes(operation!))).toEqual([])
-    expect(fake.store.get('session:unbound-session')).toBeUndefined()
+    expect(fake.binding('unbound-session')).toBeUndefined()
     // A refused share leaves nothing that blocks the session.
     expect((await $.prompt.submit(prompt('still usable'))).drop).toBeUndefined()
     await $.session.end(sessionEnd(fake.session))
@@ -440,24 +440,24 @@ describe('joining', () => {
       await $.turn.start(turnStart('parent-turn', 'before the move'))
       await $.turn.complete(turnComplete('parent-turn'))
       await fake.settle()
-      expect((fake.store.get(`session:${parent}`) as any).transcript).toBe(transcript)
+      expect((fake.binding(parent) as any).transcript).toBe(transcript)
       // Claude Code moves the conversation to a new session and says so at the end of the old transcript.
       fake.files.set(transcript, `{"type":"user"}\n{"type":"continued-in","sessionId":"${parent}","continuedInSessionId":"continued"}\n`)
       // `/background` ends the old session first; the agents overview keeps it open behind the new one.
       if (order === 'background') {
         await $.session.end({ ...sessionEnd(parent), reason: 'other' })
         expect(fake.unmounts).toEqual([])
-        expect(fake.store.get(`session:${parent}`)).toMatchObject({ continuedIn: 'continued' })
+        expect(fake.binding(parent)).toMatchObject({ continuedIn: 'continued' })
       }
       const mounts = fake.operations().filter((operation) => operation === 'mount').length
       fake.session = 'continued'
       fake.producer = parent
       await $.session.start({ ...sessionStart, cwd: directory })
       await fake.advance(0)
-      expect(fake.store.get('session:continued')).toMatchObject({
+      expect(fake.binding('continued')).toMatchObject({
         thread: fake.threadId, joined: true, producer: parent, owner: parent, directory,
       })
-      expect(fake.store.get(`session:${parent}`)).toMatchObject({ continuedIn: 'continued' })
+      expect(fake.binding(parent)).toMatchObject({ continuedIn: 'continued' })
       // Restoring mounts again under the same owner, which records this process as its owner.
       expect(fake.operations().filter((operation) => operation === 'mount')).toHaveLength(mounts + 1)
       expect(fake.delta().filter((argv) => argv[3] === 'mount').at(-1)).toContain(parent)
@@ -513,7 +513,7 @@ describe('joining', () => {
     await $.session.start(sessionStart)
     await $.command.run({ ...shareCommand, args: `join ${fake.shareId}` })
     await finishJoin(fake)
-    const binding = structuredClone(fake.store.get(`session:${fake.session}`)) as any
+    const binding = structuredClone(fake.binding()) as any
     const session = fake.session
     await $.session.end({ ...sessionEnd(session), reason: 'prompt_input_exit' })
     // Exiting released the checkouts; Claude comes back in whatever directory it was launched from.
@@ -529,7 +529,7 @@ describe('joining', () => {
     await fake.advance(0)
     expect(fake.cwd).toBe(binding.directory)
     expect(fake.sessionCommands.slice(moves)).toEqual([{ command: 'cd', args: binding.directory }])
-    expect(fake.store.get(`session:${session}`)).toEqual(binding)
+    expect(fake.binding(session)).toEqual(binding)
     expect(fake.delta().slice(commands).some((argv) => argv.includes('mount'))).toBe(true)
     expect(fake.delta().slice(commands).filter((argv) => argv[3] === 'mount').every((argv) => !argv.includes('--join'))).toBe(true)
     expect(fake.operations().slice(commands).some((operation) => ['create', 'attach', 'share'].includes(operation!))).toBe(false)
@@ -563,7 +563,7 @@ describe('joining', () => {
     const own = `${MOUNTS}/${session}/delta`
     // An earlier plugin version put a session with several worktrees in the thread folder.
     const folder = `${FOLDERS}/${session}`
-    fake.store.set(`session:${session}`, { ...fake.store.get(`session:${session}`) as object, directory: folder })
+    fake.setBinding(session, { ...fake.binding(session) as object, directory: folder })
     await $.session.end({ ...sessionEnd(session), reason: 'prompt_input_exit' })
     // Claude forgets added directories with the session.
     fake.addedDirectories = []
@@ -573,7 +573,7 @@ describe('joining', () => {
     await fake.advance(0)
     expect(fake.sessionCommands.slice(commands)).toEqual([
       { command: 'cd', args: own }, { command: 'add-dir', args: `${MOUNTS}/${session}/zed` }])
-    expect((fake.store.get(`session:${session}`) as any).directory).toBe(own)
+    expect((fake.binding(session) as any).directory).toBe(own)
     expect((await $.prompt.submit(prompt('after restore'))).drop).toBeUndefined()
     fake.expectClean()
     await $.session.end(sessionEnd(session))
@@ -588,7 +588,7 @@ describe('joining', () => {
     await finishJoin(fake)
     const fresh = fake.session
     expect(fresh).not.toBe(before)
-    expect(fake.store.get(`session:${fresh}`)).toMatchObject({ snapshot: false, joinTransition: { locator: link(fake), thread: fake.threadId } })
+    expect(fake.binding(fresh)).toMatchObject({ snapshot: false, joinTransition: { locator: link(fake), thread: fake.threadId } })
     expect(fake.cwd).toBe(CHECKOUT)
     expect(fake.logs.join('\n')).toContain('daemon unavailable')
     // The failure also shows in the band, in red, alongside the transcript message.
@@ -602,7 +602,7 @@ describe('joining', () => {
     expect(fake.cwd).toBe(`${MOUNTS}/${fresh}/delta`)
     expect(fake.sessionCommands.filter((entry) => entry.command === 'clear')).toHaveLength(1)
     expect(fake.operations().filter((operation) => operation === 'mount')).toHaveLength(2)
-    expect(fake.store.get(`session:${fresh}`)).toMatchObject({ snapshot: true, joined: true, owner: fresh })
+    expect(fake.binding(fresh)).toMatchObject({ snapshot: true, joined: true, owner: fresh })
     fake.expectClean()
     await $.session.end(sessionEnd(fake.session))
   })
@@ -617,7 +617,7 @@ describe('joining', () => {
     await finishJoin(fake)
     const session = fake.session
     const own = `${MOUNTS}/${session}/delta`
-    const binding = fake.store.get(`session:${session}`) as any
+    const binding = fake.binding(session) as any
     expect(binding.directory).toBe(own)
     expect(binding.mounts.map((mount: any) => [mount.name, mount.directory])).toEqual([
       ['delta', own], ['zed', `${MOUNTS}/${session}/zed`], ['web', `${MOUNTS}/${session}/web`]])
@@ -681,7 +681,7 @@ describe('joining', () => {
     expect(fake.delta().filter((argv) => argv[3] === 'mount').map((argv) => argv.includes('--join'))).toEqual([true, false])
     expect(fake.cwd).toBe(own)
     expect(fake.sessionCommands.at(-1)).toEqual({ command: 'add-dir', args: `${MOUNTS}/${session}/zed` })
-    expect((fake.store.get(`session:${session}`) as any)).toMatchObject({
+    expect((fake.binding(session) as any)).toMatchObject({
       directory: own, mounts: [{ name: 'delta', directory: own }, { name: 'zed', directory: `${MOUNTS}/${session}/zed` }] })
     // Each row's first line is what Claude is told.
     expect(fake.rows[0]).toContain('zed')
@@ -704,8 +704,8 @@ describe('joining', () => {
     expect(fake.sessionCommands.filter((entry) => entry.command === 'cd')).toHaveLength(1)
     expect(fake.addedDirectories).toEqual([`${MOUNTS}/${session}/zed`, `${MOUNTS}/${session}/web`])
     expect(fake.cwd).toBe(own)
-    expect((fake.store.get(`session:${session}`) as any).directory).toBe(own)
-    expect((fake.store.get(`session:${session}`) as any).mounts.map((mount: any) => mount.name)).toEqual(['delta'])
+    expect((fake.binding(session) as any).directory).toBe(own)
+    expect((fake.binding(session) as any).mounts.map((mount: any) => mount.name)).toEqual(['delta'])
     expect(fake.rows).toHaveLength(6)
     expect(fake.rows.at(-1)).toContain('web')
     expect(await bandText($)).toContain('web')
@@ -765,28 +765,28 @@ describe('joining', () => {
       expect(fake.watches.length).toBe(0)
       if (failure === 'clear') {
         expect(fake.session).toBe(before)
-        expect(fake.store.has(`session:${before}`)).toBe(false)
+        expect((fake.binding(before) !== undefined)).toBe(false)
       } else {
         expect(fake.session).not.toBe(before)
-        expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ snapshot: false, joinTransition: { locator: link(fake) }, next: 1, pending: [] })
+        expect(fake.binding()).toMatchObject({ snapshot: false, joinTransition: { locator: link(fake) }, next: 1, pending: [] })
         expect((await $.prompt.submit(prompt('do not run here'))).drop).toBeDefined()
-        const saved = structuredClone(fake.store.get(`session:${fake.session}`))
+        const saved = structuredClone(fake.binding())
         const commands = fake.delta().length
         expect(await fake.share($)).toContain('/delta-join')
         expect(fake.exports).toBe(0)
         expect(fake.delta().length).toBe(commands)
-        expect(fake.store.get(`session:${fake.session}`)).toEqual(saved)
+        expect(fake.binding()).toEqual(saved)
         await $.session.end(sessionEnd(fake.session))
         await $.session.start(sessionStart)
         expect(fake.logs.join('\n')).toContain((saved as any).directory)
         expect((await $.prompt.submit(prompt('still blocked after restart'))).drop).toBeDefined()
         await $.command.run({ ...shareCommand, args: 'join another-link' })
         await finishJoin(fake)
-        expect(fake.store.get(`session:${fake.session}`)).toEqual(saved)
+        expect(fake.binding()).toEqual(saved)
         fake.refuseCd = false
         await $.command.run({ ...shareCommand, args: `join ${link(fake)}` })
         await finishJoin(fake)
-        expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ snapshot: true, joined: true })
+        expect(fake.binding()).toMatchObject({ snapshot: true, joined: true })
         expect(fake.sessionCommands.filter((entry) => entry.command === 'clear')).toHaveLength(1)
         expect(fake.operations().filter((operation) => operation === 'mount')).toHaveLength(2)
       }
@@ -828,13 +828,13 @@ describe('joining', () => {
     await $.session.start(sessionStart)
     await $.command.run({ ...shareCommand, args: `join ${link(fake)}` })
     await finishJoin(fake)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ snapshot: false, joinTransition: { thread: fake.threadId } })
+    expect(fake.binding()).toMatchObject({ snapshot: false, joinTransition: { thread: fake.threadId } })
     expect((await $.prompt.submit(prompt('no sequence reuse'))).drop).toBeDefined()
     fake.server.next = 1
     fake.root = CHECKOUT
     await $.command.run({ ...shareCommand, args: `join ${link(fake)}` })
     await finishJoin(fake)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ snapshot: false })
+    expect(fake.binding()).toMatchObject({ snapshot: false })
     expect(fake.watches).toEqual([])
     expect(fake.records()).toEqual([])
     await $.session.end(sessionEnd(fake.session))
@@ -870,7 +870,7 @@ describe('joining', () => {
     // Observing turn.abort does not mean its asynchronous finish is persisted.
     // The host's aborted completion provides the durable lifecycle boundary.
     await $.turn.complete(turnComplete('native-offline', 'aborted'))
-    expect((fake.store.get(`session:${fake.session}`) as any).pending).toHaveLength(2)
+    expect((fake.binding() as any).pending).toHaveLength(2)
     fake.appendOffline = false
     await fake.advance(60_000)
     expect(fake.finishes()).toEqual(fake.starts())
@@ -972,6 +972,13 @@ describe('joining', () => {
       await $.session.start({ ...sessionStart, surface })
       await $.command.run({ ...shareCommand, args: `join ${link(fake)}` })
       await finishJoin(fake)
+      // Claude is shown this item once, however often the session joins again.
+      const item = remoteItem('Already handed off', { id: 'known' })
+      const ledger = { thread: fake.threadId, items: { known: await itemFingerprint(item) } }
+      fake.upsert(item)
+      await fake.settle()
+      const shown = [...fake.rows]
+      expect(shown).toHaveLength(1)
       await $.turn.start(turnStart('previous-turn'))
       await $.tool.call(bash('previous-tool', 'echo recorded'))
       await $.turn.complete(turnComplete('previous-turn'))
@@ -981,14 +988,10 @@ describe('joining', () => {
       await $.tool.call(bash('pending-tool', 'echo queued'))
       await fake.advance(0)
       const session = fake.session
-      const binding = structuredClone(fake.store.get(`session:${session}`)) as any
+      const binding = structuredClone(fake.binding(session)) as any
       const files = binding.pending.flatMap((entry: any) => entry.files).map((path: string) => [path, fake.files.get(path)])
       expect(binding.pending).toHaveLength(1)
       expect(binding.lastTurnSequence).toBeGreaterThan(0)
-      const item = remoteItem('Already handed off', { id: 'known' })
-      const ledger = { thread: fake.threadId, items: { known: await itemFingerprint(item) } }
-      fake.server.items.set(item.id, item)
-      fake.store.set(`appended:${session}`, ledger)
       fake.live()!.exit(1)
       await fake.advance(0)
       const transitions = structuredClone(fake.sessionCommands)
@@ -998,23 +1001,23 @@ describe('joining', () => {
       await $.command.run({ ...shareCommand, args: `join ${fake.threadId}` })
       await finishJoin(fake)
       expect(fake.session).toBe(session)
-      expect(fake.store.get(`session:${session}`)).toEqual(binding)
+      expect(fake.binding(session)).toEqual(binding)
       for (const [path, content] of files) expect(fake.files.get(path)).toBe(content)
       expect(fake.records()).toEqual(recorded)
-      expect(fake.store.get(`appended:${session}`)).toEqual(ledger)
-      expect(fake.rows).toEqual([])
+      expect(fake.ledger(session)).toEqual(ledger)
+      expect(fake.rows).toEqual(shown)
       expect(fake.sessionCommands).toEqual(transitions)
       expect(fake.operations().slice(commands).every((operation) => ['mount', 'status', 'watch', 'append'].includes(operation!))).toBe(true)
       fake.appendOffline = false
       await $.command.run({ ...shareCommand, args: `join ${fake.shareId}` })
       await finishJoin(fake)
-      const recovered = fake.store.get(`session:${session}`) as any
-      expect(recovered).toEqual({ ...binding, pending: [] })
+      const recovered = fake.binding(session) as any
+      expect(recovered).toEqual({ ...binding, acknowledged: binding.next - 1, pending: [] })
       expect(recovered.next).toBeGreaterThan(1)
       expect(recovered.lastTurnSequence).toBe(binding.lastTurnSequence)
       expect(fake.records().slice(0, recorded.length)).toEqual(recorded)
       expect(fake.updates().filter((entry) => entry.update?.toolCallId === 'pending-tool')).toHaveLength(1)
-      expect(fake.store.get(`appended:${session}`)).toEqual(ledger)
+      expect(fake.ledger(session)).toEqual(ledger)
       expect(fake.sessionCommands).toEqual(transitions)
       // The reconnected conversation keeps reporting in the band.
       expect(await bandText($)).toContain(LIVE)
@@ -1034,7 +1037,7 @@ describe('joining', () => {
     await $.tool.call(bash('old-pending', 'echo queued for the first thread'))
     await fake.advance(0)
     const previous = fake.session
-    const binding = structuredClone(fake.store.get(`session:${previous}`)) as any
+    const binding = structuredClone(fake.binding(previous)) as any
     const transitions = fake.sessionCommands.length
     // Switch the CLI fixture to a separate shared thread with an empty producer.
     fake.threadId = 'different-canonical-thread'
@@ -1046,12 +1049,12 @@ describe('joining', () => {
     fake.appendOffline = false
     await $.command.run({ ...shareCommand, args: `join ${link(fake)}` })
     await finishJoin(fake)
-    const joined = fake.store.get(`session:${fake.session}`) as any
+    const joined = fake.binding() as any
     expect(fake.session).not.toBe(previous)
     expect(joined).toMatchObject({ joined: true, thread: fake.threadId, next: 1, pending: [] })
     expect(joined.directory).not.toBe(binding.directory)
     expect(fake.sessionCommands.slice(transitions)).toEqual([{ command: 'clear', args: '' }, { command: 'cd', args: joined.directory }])
-    expect(fake.store.get(`session:${previous}`)).toMatchObject(binding)
+    expect(fake.binding(previous)).toMatchObject(binding)
     for (const entry of binding.pending) for (const path of entry.files) expect(fake.files.has(path)).toBe(true)
     expect(fake.exports).toBe(0)
     expect(fake.entered).toEqual([])
@@ -1065,7 +1068,7 @@ describe('joining', () => {
     await $.command.run({ ...shareCommand, args: `join ${link(fake)}` })
     await finishJoin(fake)
     const previous = fake.session
-    const binding = structuredClone(fake.store.get(`session:${previous}`)) as any
+    const binding = structuredClone(fake.binding(previous)) as any
     const transitions = structuredClone(fake.sessionCommands)
     let observed!: () => void
     let release!: () => void
@@ -1082,7 +1085,7 @@ describe('joining', () => {
     await $.session.end(sessionEnd(previous))
     fake.session = 'replacement-session'
     const replacement = { ...binding, session: fake.session, owner: fake.session }
-    fake.store.set(`session:${fake.session}`, replacement)
+    fake.setBinding(fake.session, replacement)
     await $.session.start({ ...sessionStart, cwd: fake.cwd })
     await fake.advance(0)
     const watch = fake.live()!
@@ -1092,8 +1095,8 @@ describe('joining', () => {
     expect(fake.session).toBe('replacement-session')
     expect(fake.live()).toBe(watch)
     expect(watch.closed).toBe(false)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ thread: fake.threadId, joined: true, owner: fake.session })
-    expect(fake.store.get(`session:${previous}`)).toMatchObject(binding)
+    expect(fake.binding()).toMatchObject({ thread: fake.threadId, joined: true, owner: fake.session })
+    expect(fake.binding(previous)).toMatchObject(binding)
     expect(fake.sessionCommands.slice(0, transitions.length)).toEqual(transitions)
     expect(fake.operations().length).toBe(commands)
     expect(fake.rows).toEqual([])
@@ -1122,9 +1125,9 @@ describe('joining', () => {
     await transition
     expect(fake.sessionCommands).toEqual([])
     expect(fake.operations()).not.toContain('mount')
-    expect(fake.store.has(`session:${fresh}`)).toBe(false)
+    expect((fake.binding(fresh) !== undefined)).toBe(false)
     expect(fake.cwd).toBe('/replacement')
-    expect(fake.store.has('session:replacement-session')).toBe(false)
+    expect((fake.binding('replacement-session') !== undefined)).toBe(false)
     expect(fake.watches).toEqual([])
     expect(fake.rows).toEqual([])
     await $.session.end(sessionEnd(fake.session))
@@ -1151,8 +1154,8 @@ describe('joining', () => {
     await $.session.start({ ...sessionStart, cwd: fake.cwd })
     release()
     await transition
-    expect(fake.store.get(`session:${fresh}`)).toMatchObject({ snapshot: false, joinTransition: { locator: link(fake) } })
-    expect(fake.store.has('session:replacement-session')).toBe(false)
+    expect(fake.binding(fresh)).toMatchObject({ snapshot: false, joinTransition: { locator: link(fake) } })
+    expect((fake.binding('replacement-session') !== undefined)).toBe(false)
     expect(fake.watches).toEqual([])
     expect(fake.rows).toEqual([])
     expect(fake.cwd).toBe('/replacement')
@@ -1171,7 +1174,7 @@ describe('joining', () => {
     expect(fake.session).toBe(previous)
     expect(fake.sessionCommands).toEqual([])
     expect(fake.operations()).not.toContain('mount')
-    expect(fake.store.has(`session:${fake.session}`)).toBe(false)
+    expect((fake.binding() !== undefined)).toBe(false)
     expect(fake.watches).toEqual([])
     await $.session.end(sessionEnd(fake.session))
   })
@@ -1183,7 +1186,7 @@ describe("a session in a Delta thread's checkout", () => {
     const fake = managedCheckout(on, $)
     fake.answerQuestion = (question) => answer(question, CONTINUE_AS_SUBTHREAD)
     await $.session.start(sessionStart)
-    await fake.settleUntil(() => (fake.store.get(`session:${fake.session}`) as any)?.joined === true)
+    await fake.settleUntil(() => (fake.binding() as any)?.joined === true)
     await fake.settle()
     expect(fake.questions).toHaveLength(1)
     expect(JSON.stringify(fake.questions[0])).toContain('“Review the SDK”, which everyone on your Delta team can see')
@@ -1191,7 +1194,7 @@ describe("a session in a Delta thread's checkout", () => {
     // The session's own mount, not a join of someone's thread, and Claude moved into it.
     expect(fake.mountRequests).toEqual([{ owner: fake.session, folder: true, join: false }])
     expect(fake.cwd).toBe(`${MOUNTS}/${fake.session}/delta`)
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({
+    expect(fake.binding()).toMatchObject({
       joined: true, thread: fake.threadId, managedCheckout: { thread: PARENT, choice: 'subthread' },
     })
     expect((await $.prompt.submit(prompt('in the subthread'))).drop).toBeUndefined()
@@ -1209,7 +1212,7 @@ describe("a session in a Delta thread's checkout", () => {
     fake.answerQuestion = (question) => answer(question, DONT_SYNC)
     await $.session.start(sessionStart)
     await fake.settle()
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ snapshot: false, managedCheckout: { thread: PARENT, choice: 'off' } })
+    expect(fake.binding()).toMatchObject({ snapshot: false, managedCheckout: { thread: PARENT, choice: 'off' } })
     expect((await $.prompt.submit(prompt('unsynced'))).drop).toBeUndefined()
     await $.tool.call(bash('unsynced', 'echo local'))
     await $.session.end(sessionEnd(fake.session))
@@ -1241,7 +1244,7 @@ describe("a session in a Delta thread's checkout", () => {
     expect((await $.prompt.submit(prompt('while broken'))).drop).toContain('Run /delta-share to retry')
     fake.commandFault = undefined
     await $.command.run(shareCommand)
-    await fake.settleUntil(() => (fake.store.get(`session:${fake.session}`) as any)?.joined === true)
+    await fake.settleUntil(() => (fake.binding() as any)?.joined === true)
     await fake.settle()
     // The move resumes with the same subthread rather than asking or creating another.
     expect(fake.questions).toHaveLength(1)
@@ -1263,7 +1266,7 @@ describe("a session in a Delta thread's checkout", () => {
     await $.command.run(typedDelta('pause'))
     await fake.settle()
     expect((await $.prompt.submit(prompt('paused'))).drop).toBeUndefined()
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({ snapshot: false, managedCheckout: { thread: PARENT, choice: 'off' } })
+    expect(fake.binding()).toMatchObject({ snapshot: false, managedCheckout: { thread: PARENT, choice: 'off' } })
     expect(fake.records()).toEqual([])
     fake.commandFault = undefined
     fake.expectClean()
@@ -1275,11 +1278,11 @@ describe("a session in a Delta thread's checkout", () => {
     // Dismissing the question at the start leaves the session unsynced until it is shared.
     await $.session.start(sessionStart)
     await fake.settle()
-    expect(fake.store.get(`session:${fake.session}`)).toBeUndefined()
+    expect(fake.binding()).toBeUndefined()
     fake.answerQuestion = (question) => answer(question, CONTINUE_AS_SUBTHREAD)
     await $.command.run(shareCommand)
-    await fake.settleUntil(() => (fake.store.get(`session:${fake.session}`) as any)?.joined === true)
-    await fake.settleUntil(() => (fake.store.get(`session:${fake.session}`) as any)?.pending.length === 0)
+    await fake.settleUntil(() => (fake.binding() as any)?.joined === true)
+    await fake.settleUntil(() => (fake.binding() as any)?.pending.length === 0)
     const exported = fake.records().length
     expect(exported).toBeGreaterThan(0)
     expect(fake.cwd).toBe(`${MOUNTS}/${fake.session}/delta`)

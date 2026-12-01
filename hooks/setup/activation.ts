@@ -1,12 +1,12 @@
 /**
  * Starting a session's recording: activating its binding, continuing a conversation Claude Code moved
- * to a new session, the setup offer, automatic recording from the repository's policy, and pruning.
+ * to a new session, the setup offer, and automatic recording from the repository's policy.
  */
 import { AccessRequiredError, requireAuthentication } from '../cli/auth'
 import { clearProgress, finishProgress, setProgress } from '../band/band'
 import { childKey } from '../subagents/children'
 import {
-  collectAcknowledgedOutbox, drain, endDeliveryFailures, recordsOffline, recoverExecution, scheduleOutboxCleanup,
+  collectAcknowledgedOutbox, drain, endDeliveryFailures, recordsOffline, recoverExecution,
 } from '../recording/delivery'
 import { CONTRACT_TIMEOUT_MS, requireContract, resolveCli, threadCreate } from '../cli/delta-cli'
 import { authenticationHost, claudeInteraction, notifyOnce, setupEnv } from './interaction'
@@ -18,15 +18,21 @@ import { listOrganizations, organizationName } from './organizations'
 import { startPluginUpdates } from '../plugin-update/updates'
 import { policyPath, type ProjectPolicy, readProjectPolicy, recordsAutomatically } from './project-policy'
 import {
-  activation, type AutoUpload, type Binding, boundDirectory, drawnRowKey, isPaused, key, ledgerKey, listStoreKeys, load,
-  pauseCheckout, pauseSessionHint, producerOf, rememberTranscriptPath, report, requests, resumeCheckout, save, serial,
-  sessions, type SessionState, stateFor, stillActive, storedBinding, transcriptPathOf,
+  activation, type AutoUpload, type Binding, bindingDamaged, boundDirectory, clearBinding, isPaused, load, loadUnclaimed,
+  markContinued, pauseCheckout, pauseSessionHint, producerOf, rememberTranscriptPath,
+  report, requests, resumeCheckout, save, savedSessions, serial, sessions, type SessionState, stateFor,
+  stillActive, storedBinding, transcriptPathOf,
 } from '../core/session-state'
+import { pendingCount } from '../core/binding'
+import { claimHeld, claimRefused, claimUnverified, holdsClaim, recorderElsewhere, retryClaim } from '../core/claims'
 import type { Host } from '../core/host'
+import { pruneSessions } from './pruning'
+import { SavedLedger, sessionLedger } from '../watch/ledger'
+import { migrateStore } from './store-migration'
 import { offerOnboarding, type OnboardingStore, releaseOnboarding } from './setup'
 import { offerManagedCheckout } from '../sharing/managed-checkout'
-import { checkoutRoot, joinedBindingAt } from '../sharing/share'
-import { restoreAbandonedWorktrees, storedChildBinding } from '../subagents/subagents'
+import { checkoutRoot, conversationPoint, joinedBindingAt, recordSince } from '../sharing/share'
+import { restoreAbandonedWorktrees } from '../subagents/subagents'
 import {
   classifyCommandFailure, ContractRefusalError, DeltaCommandError, permanentFailureAdvice,
 } from '../cli/thread-commands'
@@ -62,7 +68,110 @@ export function retryAutomaticActivation(host: Host, session: string, runtime: S
     void activateAutomatically(host, session, binding.checkout, binding.autoUpload).catch(() => {})
 }
 
+/** How long after a claim could not be confirmed it is asked for again; the last wait repeats. */
+export const CLAIM_RETRY_MS = [2_000, 5_000, 10_000, 30_000]
+
+/** Ask for `session`'s claim again later. The first call notes where the conversation stands. */
+async function awaitClaim(host: Host, session: string) {
+  const runtime = stateFor(session)
+  runtime.unrecordedSince ??= { ...await conversationPoint(host), turns: await host.session.turns() }
+  host.ui.invalidate()
+  if (runtime.claimRetry) return
+
+  const attempt = runtime.claimRetries ?? 0
+  runtime.claimRetries = attempt + 1
+  runtime.claimRetry = host.clock.after(CLAIM_RETRY_MS[Math.min(attempt, CLAIM_RETRY_MS.length - 1)]!, () => {
+    runtime.claimRetry = undefined
+    void retryClaimOf(host, session).catch((error) => report(host, error))
+  })
+}
+
+function endClaimWait(host: Host, session: string) {
+  const runtime = stateFor(session)
+  if (runtime.claimRetries === undefined) return
+  runtime.claimRetry?.cancel()
+  runtime.claimRetry = undefined
+  runtime.claimRetries = undefined
+  host.ui.invalidate()
+}
+
+async function retryClaimOf(host: Host, session: string) {
+  const runtime = stateFor(session)
+  if (activation.session !== session) return
+
+  // What was said meanwhile is added a whole turn at a time, so a running turn is waited out.
+  if (runtime.currentTurnId || requests.share || requests.join) {
+    runtime.claimRetries = Math.max(0, (runtime.claimRetries ?? 1) - 1)
+    await awaitClaim(host, session)
+    return
+  }
+
+  const automatic = runtime.automaticAfterClaim
+  if (!automatic) {
+    await activate(host, session)
+    return
+  }
+
+  retryClaim(session)
+  if (!await holdsClaim(host, session)) {
+    if (claimUnverified(session)) {
+      await awaitClaim(host, session)
+    } else {
+      await activate(host, session)
+    }
+    return
+  }
+  if (activation.session !== session) return
+
+  endClaimWait(host, session)
+  runtime.automaticAfterClaim = undefined
+  runtime.unrecordedSince = undefined
+  if (await host.session.turns() === automatic.turns) {
+    await activateAutomatically(host, session, automatic.root, automatic.upload)
+  } else {
+    // Recording from here would leave the session's start out of the thread; a share exports all of it.
+    host.ui.invalidate()
+    await host.ui.log("Delta couldn't start recording this session when it began. Run /delta-share to record it.", { to: 'transcript' })
+  }
+}
+
+async function recordUnrecorded(host: Host, session: string, binding: Binding, owns: () => boolean): Promise<Binding> {
+  const runtime = stateFor(session)
+  const since = runtime.unrecordedSince
+  runtime.unrecordedSince = undefined
+  if (!since || !binding.thread || !binding.snapshot || binding.stopped) return binding
+  if (await host.session.turns() === since.turns) return binding
+
+  try {
+    await recordSince(host, session, since, owns)
+  } catch (error) {
+    if (owns()) await report(host, error)
+  }
+  return serial(() => load(host, session))
+}
+
+/** What a session reads when it resumes and none of its saved state can be read. */
+export const LOST_STATE_NOTICE = 'Session state has been corrupted. Run /delta-share to record again.'
+
+/** Each session's activation while it runs, for {@link activationSettled}. */
+const activationsRunning = new Map<string, Promise<void>>()
+
 export async function activate(host: Host, session: string, isCurrent = () => true) {
+  const running = activateSession(host, session, isCurrent)
+  activationsRunning.set(session, running)
+  try {
+    await running
+  } finally {
+    if (activationsRunning.get(session) === running) activationsRunning.delete(session)
+  }
+}
+
+/** Whether `session`'s activation is running. */
+export function activating(session: string): boolean {
+  return activationsRunning.has(session)
+}
+
+async function activateSession(host: Host, session: string, isCurrent: () => boolean) {
   const epoch = ++activation.epoch
   const ownsActivation = () => epoch === activation.epoch && isCurrent()
   activation.activating = session
@@ -75,14 +184,42 @@ export async function activate(host: Host, session: string, isCurrent = () => tr
     if (activation.session !== session) await stopConversation()
     if (!ownsActivation()) return
     activation.session = session
+    // The process that recorded this session may have ended since it was last asked.
+    retryClaim(session)
     let binding = await serial(() => load(host, session))
     if (!ownsActivation()) return
+    if (recorderElsewhere(session)) {
+      endClaimWait(host, session)
+      stateFor(session).binding = binding
+      const recorded = await storedBinding(host, session)
+      // The band says so for as long as it holds; a transcript line would scroll away and go stale.
+      if (recorded?.thread && !recorded.stopped) {
+        stateFor(session).recordedElsewhere = true
+        host.ui.invalidate()
+      }
+      return
+    }
+    if (claimUnverified(session)) {
+      stateFor(session).binding = binding
+      await awaitClaim(host, session)
+      return
+    }
+    endClaimWait(host, session)
+    binding = await recordUnrecorded(host, session, binding, ownsActivation)
+    if (!ownsActivation()) return
+    // Both copies of its saved state can be lost to a power cut mid-save; the session starts unrecorded.
+    if (!binding.thread && await bindingDamaged(host, session)) await notifyOnce(host, LOST_STATE_NOTICE)
     // A session that resumes is live again: drop the end marker so bounded cleanup never removes it.
+    // The binding is read again in the same step as the save: rows that waited for a catch-up are
+    // recorded as soon as it ends, and saving an earlier copy would undo them.
     if (binding.endedAt !== undefined) {
-      const live = { ...binding }
-      delete live.endedAt
-      await serial(() => save(host, live))
-      binding = live
+      binding = await serial(async () => {
+        const live = { ...await load(host, session) }
+        if (live.endedAt === undefined) return live
+        delete live.endedAt
+        await save(host, live)
+        return live
+      })
     }
     // A conversation Claude Code moved here from a recording session keeps recording, here.
     if (continuationCandidate(session, binding)) {
@@ -120,12 +257,6 @@ export async function activate(host: Host, session: string, isCurrent = () => tr
       }
     }
     endDeliveryFailures(runtime)
-    scheduleOutboxCleanup(host, binding)
-    // Bounded store retention: entries for sessions that ended long ago are pruned only when they
-    // hold nothing a later session would need. It never blocks activation.
-    void pruneStore(host).catch((error) =>
-      host.ui.log(`Delta could not clean up old recordings: ${errorText(error)}`, { to: 'debug' }))
-      .catch(() => { /* Claude can close before the background notice is logged. */ })
     // An automatic session whose activation never finished, for example because Delta was unreachable
     // when it started, resumes that activation rather than waiting for a thread it does not have yet.
     if (activationIncomplete(runtime)) {
@@ -174,12 +305,15 @@ export async function activate(host: Host, session: string, isCurrent = () => tr
       if (ownsActivation() && binding.autoUpload) followUpload(host, session)
       if (ownsActivation() && !isPaused(runtime)) await recoverExecution(host, session)
     }
-    if (ownsActivation() && !runtime.captureFailure && binding.thread && binding.pending.length)
+    if (ownsActivation() && !runtime.captureFailure && binding.thread && pendingCount(binding))
       void drain(host, session).catch((error) => report(host, error))
     if (ownsActivation() && binding.children?.length)
       void restoreChildren(host, session, binding).catch((error) => report(host, error))
   } finally {
     if (epoch === activation.epoch) activation.activating = ''
+    // However activation ended: a paused session, or one a full store refused a write, still has to
+    // empty the store.
+    cleanStoreInBackground(host)
   }
 }
 
@@ -189,7 +323,7 @@ export async function finishRestoredActivation(host: Host, session: string, bind
   if (binding.autoUpload) followUpload(host, session)
   if (!isPaused(runtime)) await recoverExecution(host, session)
   if (!owns()) return
-  if (!runtime.captureFailure && binding.pending.length)
+  if (!runtime.captureFailure && pendingCount(binding))
     void drain(host, session).catch((error) => report(host, error))
   if (binding.children?.length)
     void restoreChildren(host, session, binding).catch((error) => report(host, error))
@@ -395,10 +529,7 @@ export async function forgetSessionStart(host: Host, session: string, reason: st
   // A setup offer still open when its session ends was never decided, so the next session offers it again.
   const offer = openOnboarding.get(session)
   openOnboarding.delete(session)
-  if (offer) {
-    try { await releaseOnboarding(onboardingStore(host), offer) }
-    catch { /* the offer then simply stays consumed, as before */ }
-  }
+  if (offer) await releaseOnboarding(onboardingStore(host), offer)
   // A session that ended can never reach its capture boundary; release anything held on it.
   decideCapture(session)
 }
@@ -438,32 +569,65 @@ async function continuationOf(host: Host, transcript: string): Promise<string | 
  * history, as a continuation does, and it has recorded nothing of its own.
  */
 export function continuationCandidate(session: string, binding: Binding): boolean {
+  // A session this process does not record reads as unbound here, whatever it has saved.
   return sessionStarts.get(session) === 'resume' && !binding.thread && !binding.snapshot && !binding.joinTransition &&
-    !binding.stopped
+    !binding.stopped && !claimRefused(session)
 }
 
 /** Find the prior recording, or report why its store couldn't be searched. */
 export async function continuedFrom(
   host: Host, session: string, isCurrent = () => true,
 ): Promise<Binding | 'unavailable' | undefined> {
-  let keys: string[]
-  try { keys = await listStoreKeys(host) }
+  let reach: string[]
+  try { reach = await recordingsInReach(host, session) }
   catch (error) {
     if (isCurrent()) await notifyOnce(host, errorText(error))
     return 'unavailable'
   }
   const now = await host.clock.now()
-  for (const storeKey of keys) {
-    if (!storeKey.startsWith('session:') || storeKey === key(session)) continue
-    const candidate = await storedBinding(host, storeKey)
-    // A conversation paused with /delta pause is continued too, and stays paused in its new session.
-    if (!candidate?.thread || !(candidate.snapshot || candidate.stopped)) continue
+  for (const other of reach) {
+    const candidate = await storedBinding(host, other)
+    if (!candidate || !mayBeContinuedBy(candidate, session, now)) continue
     if (candidate.continuedIn === session) return candidate
-    if (candidate.continuedIn || !candidate.transcript) continue
-    if (candidate.endedAt !== undefined && candidate.endedAt < now - CONTINUATION_HORIZON_MS) continue
-    try { if (await continuationOf(host, candidate.transcript) === session) return candidate }
+    try { if (await continuationOf(host, candidate.transcript!) === session) return candidate }
     catch { /* an unreadable transcript continues nothing */ }
   }
+}
+
+/**
+ * The sessions whose conversation `session` may continue. Reading every saved binding is what a look
+ * costs, and which sessions record does not change while `session` starts, so they are read once:
+ * a look made meanwhile shares that read, and a later one reads again only these few bindings and
+ * their transcripts, which is what the first prompt's second look is for.
+ */
+function recordingsInReach(host: Host, session: string): Promise<string[]> {
+  const runtime = stateFor(session)
+  if (runtime.recordingsInReach) return runtime.recordingsInReach
+
+  const reading = (async () => {
+    const now = await host.clock.now()
+    const reach: string[] = []
+    for (const other of await savedSessions(host)) {
+      if (other === session) continue
+      const candidate = await storedBinding(host, other)
+      if (candidate && mayBeContinuedBy(candidate, session, now)) reach.push(other)
+    }
+    return reach
+  })()
+  runtime.recordingsInReach = reading
+  // A read that failed is made again by the next look.
+  reading.catch(() => {
+    if (runtime.recordingsInReach === reading) delete runtime.recordingsInReach
+  })
+  return reading
+}
+
+function mayBeContinuedBy(candidate: Binding, session: string, now: number): boolean {
+  // A conversation paused with /delta pause is continued too, and stays paused in its new session.
+  if (!candidate.thread || !(candidate.snapshot || candidate.stopped)) return false
+  if (candidate.continuedIn === session) return true
+  if (candidate.continuedIn || !candidate.transcript) return false
+  return candidate.endedAt === undefined || candidate.endedAt >= now - CONTINUATION_HORIZON_MS
 }
 
 /**
@@ -476,9 +640,10 @@ export async function adoptContinuation(host: Host, session: string, parentSessi
   return serial(async () => {
     const current = await load(host, session)
     if (current.thread || current.snapshot) return
-    const parent = await load(host, parentSession)
+    // The parent's process may still hold its claim; Claude Code's record of the move outranks it.
+    const parent = await loadUnclaimed(host, parentSession)
     if (!parent.thread || (parent.continuedIn && parent.continuedIn !== session)) return
-    await save(host, { ...parent, continuedIn: session })
+    await markContinued(host, parent, session)
     const adopted: Binding = {
       ...parent, session, producer: producerOf(parent),
       owner: parent.joined ? parent.owner ?? parent.session : parent.owner,
@@ -489,9 +654,12 @@ export async function adoptContinuation(host: Host, session: string, parentSessi
     // Subagent bindings are stored under the session that ran them, which keeps delivering them.
     delete adopted.children
     // The copied transcript already shows the remote items the parent added for Claude.
-    const ledger = await host.store.get(ledgerKey(parentSession))
-    if (ledger !== undefined && await host.store.get(ledgerKey(session)) === undefined)
-      await host.store.set(ledgerKey(session), ledger)
+    const shown = await SavedLedger.open(host, parentSession, parent.thread)
+    const ledger = await sessionLedger(host, session, parent.thread)
+    if (!ledger.ids().length) {
+      for (const id of shown.ids()) ledger.set(id, shown.shown(id)!)
+      await ledger.save()
+    }
     await save(host, adopted)
     await host.ui.log(`Delta: this conversation continued from Claude session ${parentSession}; recording carries on in this session.`, { to: 'debug' })
     return adopted
@@ -509,7 +677,7 @@ export async function rememberTranscript(host: Host, session: string, transcript
 
 /** Whether this session's conversation moved to another session, which now owns its mounts. */
 export async function handedOff(host: Host, session: string): Promise<boolean> {
-  const binding = await storedBinding(host, key(session))
+  const binding = await storedBinding(host, session)
   if (!binding?.thread) return false
   if (binding.continuedIn) return true
   const transcript = transcriptPathOf(session) ?? binding.transcript
@@ -568,6 +736,8 @@ export async function startSession(host: Host, session: string, loadedMidSession
   let root: string
   let policy: ProjectPolicy
   try {
+    // Another Claude process records this session, so nothing is created or offered for it here.
+    if (claimRefused(session)) return
     try { root = await checkoutRoot(host) }
     // Outside a checkout there is nothing to record or offer.
     catch { return }
@@ -643,6 +813,13 @@ function activateAutomatically(host: Host, session: string, root: string, upload
   const task = (async () => {
     const runtime = stateFor(session)
     if (activation.session !== session || requests.join) return
+    if (!claimHeld(session) && !await holdsClaim(host, session)) {
+      if (ownsActivation() && claimUnverified(session)) {
+        runtime.automaticAfterClaim ??= { root, upload, turns: await host.session.turns() }
+        await awaitClaim(host, session)
+      }
+      return
+    }
     const existing = await serial(() => load(host, session))
     if (!ownsActivation()) return
     // A session that already holds a thread, or a binding that is not ours, is never re-created.
@@ -674,7 +851,7 @@ function activateAutomatically(host: Host, session: string, root: string, upload
       // is briefly unavailable retries from the next prompt. No thread or checkout is published yet,
       // so nothing drains against a checkout that is not attached or a thread that is not uploaded.
       if (!existing.snapshot) {
-        const staged: Binding = { session, snapshot: true, next: 1, pending: [], checkout: root, autoUpload: upload }
+        const staged: Binding = { session, snapshot: true, next: 1, acknowledged: 0, checkout: root, autoUpload: upload }
         await serial(() => save(host, staged))
         runtime.binding = staged
       }
@@ -827,13 +1004,13 @@ async function stopAutomaticRecording(host: Host, session: string, root: string,
       await save(host, { ...binding, pendingActivation: { ...binding.pendingActivation, refusal } })
       return
     }
-    await host.store.delete(key(session))
+    await clearBinding(host, session)
     const runtime = stateFor(session)
     runtime.binding = await load(host, session)
     runtime.cleanedThrough = undefined
     // Inside `serial`, so a share that starts next cannot stage a record this removal deletes. The
     // outbox is only disk, so a failed removal leaves orphans, never a wrong binding.
-    try { await collectAcknowledgedOutbox(host, { session, root: outbox, next: binding.next, pending: [] }) }
+    try { await collectAcknowledgedOutbox(host, session, binding.next - 1) }
     catch (error) {
       try { await host.ui.log(`Delta outbox removal after stopping automatic recording failed: ${String(error)}`, { to: 'debug' }) }
       catch { /* the debug log is best effort; the orphaned files harm nothing */ }
@@ -848,33 +1025,23 @@ async function stopAutomaticRecording(host: Host, session: string, root: string,
   await host.ui.log(refusal.transcript, { to: 'transcript' })
 }
 
-/** How long after a session really ends its store entries may be removed; resuming into them dies past it. */
-const STORE_HORIZON_MS = 30 * 24 * 60 * 60 * 1000
+let cleaningStore = false
 
-/**
- * Remove the store entries (`session:` binding and `appended:` ledger) of sessions that really ended
- * before the horizon and hold nothing a later session would need. A binding without an end marker may
- * be live in another Claude process, so it is never removed, and neither is any session in use here.
- *
- * The store is shared by every Claude process and has no transactions, so each session is read,
- * checked, and deleted in turn: a resume elsewhere can only be lost in that one read-to-delete window.
- */
-async function pruneStore(host: Host) {
-  const keys = await listStoreKeys(host)
-  const now = await host.clock.now()
-  const ids = new Set(keys.flatMap((storeKey) => /^(?:session|appended):(.+)$/.exec(storeKey)?.[1] ?? []))
-  for (const id of ids) {
-    if (sessions.has(id)) continue
-    const binding = await storedBinding(host, key(id))
-    if (typeof binding?.endedAt !== 'number' || binding.endedAt > now - STORE_HORIZON_MS ||
-        binding.pending?.length || binding.captureFailure || binding.joinTransition || binding.pendingActivation) continue
-    // A subagent's undelivered records keep its session, like the session's own.
-    const recorded = await Promise.all((binding.children ?? []).map((agentId) =>
-      storedChildBinding(host, id, agentId)))
-    if (recorded.some((child) => child?.pending.length)) continue
-    for (const agentId of binding.children ?? []) await host.store.delete(childKey(id, agentId))
-    await host.store.delete(key(id))
-    await host.store.delete(ledgerKey(id))
-    for (const storeKey of keys) if (storeKey.startsWith(drawnRowKey(id, ''))) await host.store.delete(storeKey)
+/** Prune ended sessions, then move what earlier versions left in the store. It never blocks activation. */
+function cleanStoreInBackground(host: Host) {
+  if (cleaningStore) return
+  cleaningStore = true
+
+  const logFailure = (error: unknown) => {
+    try {
+      host.ui.log(`Delta could not clean up old recordings: ${errorText(error)}`, { to: 'debug' })
+    } catch {
+      // Claude can close before the background notice is logged.
+    }
   }
+
+  // A prune that failed does not keep the rest in the store.
+  void pruneSessions(host).catch(logFailure)
+    .then(() => migrateStore(host)).catch(logFailure)
+    .finally(() => { cleaningStore = false })
 }

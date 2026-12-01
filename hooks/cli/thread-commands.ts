@@ -652,15 +652,14 @@ function validTurn(value: unknown): value is ThreadTurn {
 /** A reset client ledger must never cause re-import or sequence reuse. */
 export function validateThreadFrontier(
   ready: Pick<ThreadState, 'thread_id' | 'producer'>,
-  binding: { session: string; producer?: string; thread?: string; next: number; pending: readonly { sequence: number }[] },
+  binding: { session: string; producer?: string; thread?: string; next: number; acknowledged: number },
 ): void {
   if (binding.thread && binding.thread !== ready.thread_id)
     throw new Error('Delta returned a different conversation; the existing binding was preserved')
   // A continued conversation records as the session that started it; see `Binding.producer`.
   if (!ready.producer || ready.producer.source !== 'claude-code' || ready.producer.external_id !== (binding.producer ?? binding.session))
     throw new Error('Delta returned a different or missing Claude producer; the existing binding was preserved')
-  const acknowledgedThrough = binding.pending.reduce((frontier, entry) => Math.min(frontier, entry.sequence), binding.next)
-  if (ready.producer.next_sequence < acknowledgedThrough)
+  if (ready.producer.next_sequence <= binding.acknowledged)
     throw new Error('Delta has lost acknowledged client history. Restore the common account store or start a new Claude session; do not reset the sequence.')
   if (ready.producer.next_sequence > binding.next)
     throw new Error('Delta is ahead of this Claude outbox. Restore the matching producer state; do not reuse sequence numbers.')

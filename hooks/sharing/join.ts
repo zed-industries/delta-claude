@@ -5,6 +5,7 @@
 import { activate, finishRestoredActivation, handedOff, pluginData } from '../setup/activation'
 import { AccessRequiredError, requireAuthentication } from '../cli/auth'
 import { finishProgress, setProgress } from '../band/band'
+import { claimRefused } from '../core/claims'
 import { drain, endDeliveryFailures, flushUnsaved, isInDirectory, recoverExecution, verifyCheckout } from '../recording/delivery'
 import { deliveryRetryDelay } from '../recording/delivery-policy'
 import {
@@ -21,9 +22,10 @@ import { isWithin, samePath } from '../core/paths'
 import { claudeConfigDir } from '../core/transcript'
 import { worktreeHistory } from '../cli/command-outcomes'
 import {
-  activation, type Binding, isPaused, key, load, recoveryCommand, report, requests, resumeCheckout, save,
+  activation, type Binding, isPaused, load, recoveryCommand, report, requests, resumeCheckout, save,
   serial, sessions, type SessionState, stateFor, storedBinding,
 } from '../core/session-state'
+import { removeFiles } from '../core/files'
 import type { Host } from '../core/host'
 import {
   classifyCommandFailure, DeltaCommandError, type MountedThread, type ThreadMount, type ThreadState,
@@ -191,7 +193,7 @@ async function joinSession(host: Host, request: JoinRequest) {
     const transition = plan
     await serial(async () => {
       await assertJoinSession(host, target, request)
-      await save(host, { session: target, snapshot: false, next: 1, pending: [], joinTransition: transition }, () => !request.cancelled)
+      await save(host, { session: target, snapshot: false, next: 1, acknowledged: 0, joinTransition: transition }, () => !request.cancelled)
     })
     await completeJoin(host, fresh, plan, request)
   } catch (error) {
@@ -315,7 +317,7 @@ async function joinInPlace(host: Host, session: string, plan: JoinPlan, join: In
     session, thread: plan.thread, locator: plan.locator, joined: true,
     owner: plan.owner ?? session, directory: directories.workingDirectory, mounts: mounted.worktrees,
     // snapshot means live recording is enabled, not that old history must be exported.
-    snapshot: true, next: 1, pending: [],
+    snapshot: true, next: 1, acknowledged: 0,
     ...join.managedCheckout ? { managedCheckout: join.managedCheckout } : {},
   }
   const status = await retryJoinStatus(host, () => verifyCheckout(host, binding), check)
@@ -326,7 +328,7 @@ async function joinInPlace(host: Host, session: string, plan: JoinPlan, join: In
     // Read at the save, so a row staged while the mount ran keeps its place.
     const staged = join.keepStaged ? await load(host, session) : undefined
     if (staged?.snapshot && !staged.thread)
-      Object.assign(binding, { next: staged.next, pending: staged.pending, ...staged.children ? { children: staged.children } : {} })
+      Object.assign(binding, { next: staged.next, acknowledged: staged.acknowledged, ...staged.children ? { children: staged.children } : {} })
     await save(host, binding, join.isCurrent)
   })
   stateFor(session).mounted = true
@@ -488,7 +490,7 @@ async function watchHandoff(host: Host, session: string, handoff: Handoff) {
  */
 async function releaseHandoff(host: Host, handoff: Handoff, onlyUnclaimed = false) {
   if (onlyUnclaimed && !await host.fs.exists(handoffPath(handoff.owner)).catch(() => true)) return
-  await host.process.run(['rm', '-f', '--', handoffPath(handoff.owner)]).catch(() => undefined)
+  await removeFiles(host, [handoffPath(handoff.owner)]).catch(() => undefined)
   await unmountThread(host, handoff.locator, handoff.owner)
 }
 
@@ -530,7 +532,7 @@ export async function claimHandoff(host: Host, session: string, handoff: Handoff
  * and join without clearing or moving.
  */
 async function takeOverHandoff(host: Host, request: JoinRequest, handoff: Handoff) {
-  await host.process.run(['rm', '-f', '--', handoffPath(handoff.owner)])
+  await removeFiles(host, [handoffPath(handoff.owner)])
   await completeJoin(host, request.session, {
     session: request.session, cwd: request.cwd, locator: handoff.locator, thread: handoff.thread, owner: handoff.owner,
   }, request)
@@ -804,9 +806,10 @@ export async function startParticipation(host: Host, session: string, binding: B
  * hand-off nobody opened goes with the tab that offered it.
  */
 export async function releaseOnEnd(host: Host, session: string, reason: string, runtime: SessionState) {
-  if (releasesMounts(reason)) {
+  // A session this process does not record has no mounts here, nor its subagents'.
+  if (releasesMounts(reason) && !claimRefused(session)) {
     if (!await handedOff(host, session)) await releaseMounts(host, session)
-    const ended = await storedBinding(host, key(session)).catch(() => undefined)
+    const ended = await storedBinding(host, session).catch(() => undefined)
     await releaseThreadMounts(host, session, ended?.children ?? [])
   }
   const offered = runtime.offered

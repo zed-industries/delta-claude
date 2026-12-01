@@ -44,7 +44,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await $.turn.start(turnStart('native-login', 'while signing in'))
     await $.turn.complete(turnComplete('native-login'))
     await fake.settle()
-    expect(fake.store.get(`session:${fake.session}`)).toMatchObject({
+    expect(fake.binding()).toMatchObject({
       snapshot: true, autoUpload: { mode: 'private', organization: 'org-1' }, pending: expect.anything(),
     })
     expect(fake.records()).toEqual([])
@@ -73,7 +73,7 @@ test('headless automatic sync stays noninteractive when signed out', async ($, o
   await startAutomatic($, fake)
   expect(fake.authCalls).toEqual([])
   expect(fake.server.thread).toBeUndefined()
-  expect(fake.store.get(`session:${fake.session}`)).toBeUndefined()
+  expect(fake.binding()).toBeUndefined()
   expect(fake.logs.join('\n')).toContain('delta auth login')
   fake.expectClean()
 })
@@ -90,7 +90,7 @@ test('automatic sync rechecks organization membership after browser sign-in', as
   finish()
   await fake.settle()
   expect(fake.server.thread).toBeUndefined()
-  expect(fake.store.get(`session:${fake.session}`)).toBeUndefined()
+  expect(fake.binding()).toBeUndefined()
   expect(fake.logs.join('\n')).toContain("isn't a member of")
   fake.expectClean()
 })
@@ -114,7 +114,7 @@ for (const status of ['cancelled', 'expired', 'access_denied'] as const) {
     finish()
     await fake.settle()
     expect(fake.server.thread).toBeUndefined()
-    expect(fake.store.get(`session:${fake.session}`)).toBeUndefined()
+    expect(fake.binding()).toBeUndefined()
     expect([...fake.files.keys()].some((path) => path.includes('/outbox/'))).toBe(false)
     expect(fake.logs.join('\n')).toContain("This session isn't syncing. Run /delta-share to retry.")
     const calls = fake.authCalls.length

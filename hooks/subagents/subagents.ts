@@ -3,15 +3,14 @@
  * checkouts and delivery.
  */
 import type { ApiMessage, FsEntry, Timer } from 'claude-code'
-import { outbox } from '../setup/activation'
-import { restoreBinding } from '../core/binding'
+import { pendingCount, restoreBinding, withAcknowledged } from '../core/binding'
 import { type ChildBinding, childKey, childName, childOutbox, recordsSubagent, sentBy } from './children'
 import {
   capturedMessage, isOmittedTool, messageUpdates, recordedToolResults, resultUpdate, toolInfo,
 } from '../recording/content'
 import { isJsonObject } from '../core/json'
 import {
-  appendPending, collectAcknowledgedOutbox, liveActivity, type RecordBody, recordsOffline, recordsPlans,
+  appendPending, collectAcknowledgedOutbox, liveActivity, OUTBOX_CLEANUP_BATCH, type RecordBody, recordsOffline, recordsPlans,
   rememberToolResults, runningUpdate, stageOutboxRecord,
 } from '../recording/delivery'
 import { deliveryRetryDelay } from '../recording/delivery-policy'
@@ -19,10 +18,11 @@ import {
   hasWorktreeMount, stopWorktreeMount, threadCreate, threadWatch, verifiedContract, watchEvents,
 } from '../cli/delta-cli'
 import { attachWorktree, awaitCheckoutReleased, mountCheckout } from '../sharing/checkout'
-import { samePath } from '../core/paths'
+import { fileNameOf, samePath } from '../core/paths'
 import { deliverNote } from '../watch/rows'
 import {
-  boundDirectory, type HeldRow, type HookEvent, type HookNext, load, save, serial, stateFor,
+  boundDirectory, type HeldRow, type HookEvent, type HookNext, load, loadStateOrStored, save, saveState, serial, sessionFolder,
+  stateFor,
 } from '../core/session-state'
 import type { Host } from '../core/host'
 import { snapshotMessages } from '../recording/snapshot'
@@ -56,6 +56,8 @@ export type ChildRuntime = {
   redeliver?: boolean
   retryAttempts: number
   retryTimer?: Timer
+  /** The last sequence whose outbox files this process removed. */
+  cleanedThrough?: number
   /** Why Delta refused this child for good; its records stay queued and nothing retries. */
   refused?: string
   /** The turn Delta took over and Claude was asked to stop, so it is stopped once. */
@@ -121,7 +123,17 @@ export function childFor(host: Host, agentId: string): Promise<ChildRuntime | un
 
 /** The binding saved for a recorded subagent, as this plugin wrote it; see `storedBinding`. */
 export async function storedChildBinding(host: Host, session: string, agentId: string): Promise<ChildBinding | undefined> {
-  return await host.store.get(childKey(session, agentId)) as ChildBinding | undefined
+  const folder = await sessionFolder(host, session)
+  const saved = await loadStateOrStored(host, folder && childPath(folder, agentId), childKey(session, agentId))
+  // A child an earlier version of the plugin recorded stays in the store until its file holds a whole
+  // copy. One with neither has lost its saved state, and is recorded no further.
+  if (saved.kind !== 'value' && saved.kind !== 'stored') return
+  return withAcknowledged(saved.value as ChildBinding)
+}
+
+/** A recorded subagent's state file, in its session's folder. */
+export function childPath(folder: string, agentId: string): string {
+  return `${folder}/children/${fileNameOf(agentId)}`
 }
 
 export async function loadChild(host: Host, child: { session: string; agentId: string }): Promise<ChildBinding> {
@@ -131,7 +143,9 @@ export async function loadChild(host: Host, child: { session: string; agentId: s
 }
 
 export async function saveChild(host: Host, binding: ChildBinding) {
-  await host.store.set(childKey(binding.session, binding.agentId), binding)
+  const folder = await sessionFolder(host, binding.session)
+  if (!folder) throw new Error('Cannot locate Claude configuration; set CLAUDE_CONFIG_DIR.')
+  await saveState(host, childPath(folder, binding.agentId), binding)
 }
 
 export function stageChildRecord(host: Host, binding: ChildBinding, body: RecordBody): Promise<ChildBinding> {
@@ -173,7 +187,7 @@ async function discoverChild(host: Host, agentId: string): Promise<ChildRuntime 
   const child = addChild(session, agentId, parent, !background && (waitingCalls.get(parent) ?? 0) > 0)
   // Saving is the child's first step, so none of its steps can run before its state exists.
   await childStep(host, child, async () => {
-    await saveChild(host, { session, agentId, parent, name: childName(agent), next: 1, pending: [] })
+    await saveChild(host, { session, agentId, parent, name: childName(agent), next: 1, acknowledged: 0 })
     await rememberChild(host, session, agentId)
   })
   void deliverChild(host, child)
@@ -464,7 +478,7 @@ async function deliverChildOnce(host: Host, child: ChildRuntime) {
   const { thread, reference } = binding
   if (!thread || !reference) {
     // A thread without a reference cannot be written to; with nothing to send, that is no failure.
-    if (binding.pending.length || (binding.checkout && !binding.checkoutReference))
+    if (pendingCount(binding) || (binding.checkout && !binding.checkoutReference))
       throw new Error(`the recorded subagent ${child.agentId} has no thread`)
     return
   }
@@ -484,23 +498,20 @@ async function deliverChildOnce(host: Host, child: ChildRuntime) {
     child.pendingCaptures.clear()
   }
   watchChildTurn(host, child, binding)
-  while (binding.pending.length) {
+  while (pendingCount(binding)) {
     const { count, fenced, failure } = await appendPending(host, {
-      reference, thread, externalId: child.agentId,
+      reference, thread, externalId: child.agentId, folder: childOutbox(child.session, child.agentId),
       local: recordsOffline(child.session, session),
-    }, binding.pending)
+    }, binding)
     if (count) {
       let acknowledged!: ChildBinding
       await childStep(host, child, async () => {
         const current = await loadChild(host, child)
-        acknowledged = { ...current, pending: current.pending.slice(count) }
+        acknowledged = { ...current, acknowledged: current.acknowledged + count }
         await saveChild(host, acknowledged)
       })
-      // Delivery runs one at a time per child, so its cleanup needs no queue of its own.
-      void collectAcknowledgedOutbox(host, {
-        session: childOutbox(child.session, child.agentId), root: outbox, next: acknowledged.next,
-        pending: acknowledged.pending.map((entry) => ({ sequence: entry.sequence, files: [...entry.files] })),
-      }).catch((error) => reportChild(host, child, error))
+      if (acknowledged.acknowledged - (child.cleanedThrough ?? 0) >= OUTBOX_CLEANUP_BATCH)
+        cleanChildOutbox(host, child, acknowledged.acknowledged)
     }
     // Delta fenced the running turn: someone took the child over in Delta, so Claude stops it.
     const running = binding.execution?.sequence
@@ -508,6 +519,8 @@ async function deliverChildOnce(host: Host, child: ChildRuntime) {
     if (failure) throw failure
     binding = await loadChild(host, child)
   }
+  // A run that ended has usually gathered less than a batch, and may never record again.
+  if (!binding.execution) cleanChildOutbox(host, child, binding.acknowledged)
   // A checkout of its own is attached only while the child runs there; once nothing runs and what it
   // recorded is delivered, the thread keeps Delta's copy and the checkout is Claude's again.
   if (!binding.execution && binding.checkoutReference) await finishChildCheckout(host, child)
@@ -590,6 +603,17 @@ async function finishChildRun(host: Host, child: ChildRuntime) {
 }
 
 /** End a child's mount once no run of it is going on, retaining its worktree in the thread for later review. */
+/**
+ * Remove the child's outbox files up to `acknowledged`, in the background. Delivery runs one at a
+ * time per child, so its cleanup needs no queue of its own.
+ */
+function cleanChildOutbox(host: Host, child: ChildRuntime, acknowledged: number) {
+  if (acknowledged <= (child.cleanedThrough ?? 0)) return
+  void collectAcknowledgedOutbox(host, childOutbox(child.session, child.agentId), acknowledged)
+    .then(() => { child.cleanedThrough = Math.max(child.cleanedThrough ?? 0, acknowledged) })
+    .catch((error) => reportChild(host, child, error))
+}
+
 function finishChildCheckout(host: Host, child: ChildRuntime): Promise<void> {
   child.finishingCheckout ??= finishChildCheckoutOnce(host, child).finally(() => { child.finishingCheckout = undefined })
   return child.finishingCheckout

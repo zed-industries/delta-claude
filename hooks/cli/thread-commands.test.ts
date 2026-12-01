@@ -63,7 +63,7 @@ describe('thread watch', () => {
   })
 
   test('rejects mismatched, reset, or advanced producer state without changing the binding', () => {
-    const binding = { session: 'session', thread: 'thread', next: 5, pending: [{ sequence: 4 }] }
+    const binding = { session: 'session', thread: 'thread', next: 5, acknowledged: 3 }
     const before = JSON.stringify(binding)
     for (const frame of [
       { ...ready(), thread_id: 'other' },

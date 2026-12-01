@@ -267,7 +267,7 @@ async function runThread(host: Host, session: string, sender: string, target: Th
   const continuation = adoptionPrompt(name, historyText(read.items.filter((item) => !item.open), target.reference, HISTORY_BUDGET), text)
   const prompt = mountOwner ? `${checkoutNote(directories, false)}\n\n${continuation}` : continuation
   const binding: Omit<ChildBinding, 'agentId'> = {
-    session, parent: sender, name, thread: read.thread_id, reference: target.reference, next: 1, pending: [],
+    session, parent: sender, name, thread: read.thread_id, reference: target.reference, next: 1, acknowledged: 0,
     sharesParentCheckout: shares, directories, adopted: true, awaited: 'claude',
     ...mountOwner ? { mountOwner } : {}, ...read.items.length ? { reportedItem: read.items.at(-1)!.id } : {},
   }
@@ -569,7 +569,7 @@ async function adoptExistingChild(host: Host, session: string, agent: ExistingAg
   const shares = !spawn.apart
   let binding: ChildBinding = {
     session, agentId: agent.id, parent, name: childName({ name: agent.name, description: agent.description }),
-    next: 1, pending: [], sharesParentCheckout: shares,
+    next: 1, acknowledged: 0, sharesParentCheckout: shares,
     directories: shares ? await parentDirectories(host, { session, parent }) : [],
     ...agent.status === 'running' ? { awaitingSnapshot: true as const } : {},
     ...agent.status !== 'running' && spawn.worktree ? { checkout: spawn.worktree } : {},

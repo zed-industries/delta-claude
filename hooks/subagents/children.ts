@@ -6,9 +6,6 @@
 import type { Update } from '../recording/content'
 import { isJsonObject } from '../core/json'
 
-/** One staged record: its outbox files, in order, and the digest that guards them. */
-export type Entry = { sequence: number; files: string[]; digest: string }
-
 /** A recorded subagent, keyed by its session and agent id. */
 export type ChildBinding = {
   session: string
@@ -26,7 +23,8 @@ export type ChildBinding = {
   /** The actor Delta records the child's output as on this device, which its items name. */
   actorId?: string
   next: number
-  pending: Entry[]
+  /** The last sequence Delta acknowledged; the records after it, before `next`, wait in the child's outbox. */
+  acknowledged: number
   /**
    * The child's running turn: its scoped start's sequence and Claude's turn id, which is absent for a
    * run that was already going when the session started recording.

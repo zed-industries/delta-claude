@@ -18,7 +18,7 @@ import { showAnswer, shownItemId } from './watch/row-delivery'
 import { drawEcho, drawRow } from './watch/rows'
 import {
   cancelRequestsOf, endActivationOf, forgetRuntime, forgetTranscriptPath, markEnded, report, requests,
-  resetRuntime, type HookEvent, type HookNext, stateFor,
+  releaseSession, resetRuntime, type HookEvent, type HookNext, stateFor,
 } from './core/session-state'
 import {
   children, completeChildTurn, followAgentCall, forgetSubagents, recordChildRow, recordChildToolCall, recordsChildren,
@@ -88,6 +88,10 @@ function hostOf($: EngineInterface): Host {
       exists: (path) => $.fs.exists(path),
       list: (path) => $.fs.list(path),
       read: (path) => $.fs.read(path),
+      // @ts-ignore The declarations of Claude Code before 2.1.333 lack it.
+      remove: (path) => $.fs.remove(path),
+      // @ts-ignore As above.
+      rename: (from, to) => $.fs.rename(from, to),
       stat: (path, options) => $.fs.stat(path, options),
       write: (path, text) => $.fs.write(path, text),
     },
@@ -115,11 +119,17 @@ function hostOf($: EngineInterface): Host {
       append: (args) => $.session.append(args),
       cwd: () => $.session.cwd(),
       id: () => $.session.id(),
+      // @ts-ignore The declarations of Claude Code 2.1.303 lack it.
+      info: () => $.session.info(),
       messages: () => $.session.messages(),
       root: () => $.session.root(),
       surfaces: () => $.session.surfaces(),
       turns: () => $.session.turns(),
       version: () => $.session.version(),
+    },
+    settings: {
+      // @ts-ignore The declarations of Claude Code 2.1.303 take no key.
+      cleanupPeriodDays: () => $.settings.read({ key: 'cleanupPeriodDays' }),
     },
     store: {
       delete: (key) => $.store.delete(key),
@@ -229,6 +239,7 @@ export function register(on: On) {
     await releaseOnEnd(host, session, e.reason, runtime)
     // Last, since the hand-off check in releaseOnEnd still reads it.
     forgetTranscriptPath(session)
+    await releaseSession(host, session)
     return next(e)
   })
 

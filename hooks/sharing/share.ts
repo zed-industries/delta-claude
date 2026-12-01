@@ -7,7 +7,7 @@ import { AccessRequiredError, requireAuthentication } from '../cli/auth'
 import { clearProgress, finishProgress, setProgress, threadOrganization } from '../band/band'
 import { messageUpdates, recordedToolResults } from '../recording/content'
 import {
-  drain, flushUnsaved, recordsOffline, recordsPlans, rememberToolResults, stageRecord, verifyCheckout,
+  drain, flushUnsaved, recordsOffline, recordsPlans, rememberToolResults, runningUpdate, stageRecord, verifyCheckout,
 } from '../recording/delivery'
 import {
   type CommandForm, requireContract, resolveCli, stopWorktreeMount, threadCreate, threadInvite, threadShare,
@@ -24,10 +24,11 @@ import { authenticationHost, claudeInteraction } from '../setup/interaction'
 import {
   currentOrganizationId, isPersonalOrganizationId, loadOrganizationDirectory, organizationName, savedOrganization,
 } from '../setup/organizations'
+import { pendingCount } from '../core/binding'
 import { samePath } from '../core/paths'
 import {
-  activation, type Binding, digest, isPaused, listStoreKeys, load, pauseCheckout, recoveryCommand, report, requests, resetRuntime,
-  save, serial, stateFor, type StopPoint, storedBinding, transcriptPathOf,
+  activation, type Binding, boundDirectory, isPaused, load, pauseCheckout, recoveryCommand, report, requests, resetRuntime,
+  save, savedSessions, serial, stateFor, type StopPoint, storedBinding, transcriptPathOf,
 } from '../core/session-state'
 import type { Host } from '../core/host'
 import { expectedTranscript } from '../core/transcript'
@@ -36,7 +37,7 @@ import { InteractionDismissedError, InteractionUnavailableError, invitationSumma
 import { type AudienceAnswer, chooseShareAudience, type ShareAudience } from './share-audience'
 import { snapshotMessages } from '../recording/snapshot'
 import { children, deliverChild, forgetSubagents, recordsChildren } from '../subagents/subagents'
-import { errorText } from '../core/text'
+import { digest, errorText } from '../core/text'
 import { validateThreadFrontier } from '../cli/thread-commands'
 import { adoptExistingChildren, releaseThreadMounts, restoreChildren } from '../subagents/thread-runs'
 import { startConversation, stopConversation, stopWatching } from '../watch/watch'
@@ -172,7 +173,7 @@ export async function pauseSession(host: Host, session: string): Promise<Session
   await releaseThreadMounts(host, session, (stopped.children ?? []).filter((agentId) => !running.has(agentId)))
   // A share or join running for another session keeps its progress in the band.
   if (!requests.join && !requests.share) clearProgress(host)
-  return { kind: 'paused', queued: stopped.pending.length + runtime.unsaved.length }
+  return { kind: 'paused', queued: pendingCount(stopped) + runtime.unsaved.length }
 }
 
 /** A digest of Claude's last reply in the conversation, or undefined before its first. */
@@ -308,7 +309,7 @@ async function share(host: Host, request: ShareRequest, binding: Binding, audien
       throw new Error('Delta returned a different thread for this session; the existing binding was preserved')
     if (!knownThread && !created.created) {
       const status = await threadStatus(host, created.thread_id, session)
-      validateThreadFrontier(status, { session, thread: created.thread_id, next: binding.next, pending: binding.pending })
+      validateThreadFrontier(status, { session, thread: created.thread_id, next: binding.next, acknowledged: binding.acknowledged })
       // A durable identity always precedes append. A staged plan alone may have
       // been regenerated after losing the binding, so it cannot prove lineage.
       if (status.producer!.next_sequence !== 1)
@@ -401,33 +402,55 @@ async function share(host: Host, request: ShareRequest, binding: Binding, audien
  * Stage `messages` as records of the session's thread, then save the binding as `finish` makes it, in
  * one write: until it succeeds, neither a retry nor a CLI invocation can see a partial import. Each
  * message's tool results keep their structured form, read from the transcript's summaries.
+ *
+ * Once a thread has had a turn, Delta drops what Claude said outside one. So `asTurns` stages each
+ * prompt and what answered it as a turn that has already ended; a first share's history needs none.
  */
 async function stageMessages(
-  host: Host, request: ShareRequest, root: string, messages: readonly ApiMessage[], id: (index: number) => string,
-  finish: (state: Binding, lastRecord: string | undefined) => Binding,
+  host: Host, staging: { session: string; check: () => Promise<void> }, root: string, messages: readonly ApiMessage[],
+  id: (index: number) => string, finish: (state: Binding, lastRecord: string | undefined) => Binding, asTurns = false,
 ) {
-  const { session } = request
+  const { session, check } = staging
   const runtime = stateFor(session)
   const summaries = await host.session.messages()
-  await assertShareSession(host, request)
+  await check()
   const results = recordedToolResults(summaries, root)
   await serial(async () => {
     let state = await load(host, session)
-    await assertShareSession(host, request)
+    await check()
     const plans = recordsPlans(session)
     let lastRecord: string | undefined
+    let turn: number | undefined
+    const endTurn = async () => {
+      if (turn === undefined) return
+      state = await stageRecord(host, state, { turnSequence: turn, update: { sessionUpdate: 'state_update', state: 'idle' } })
+    }
+
     for (const [index, message] of messages.entries()) {
+      if (asTurns && (turn === undefined || isPrompt(message))) {
+        await endTurn()
+        turn = state.next
+        state = await stageRecord(host, state, { turnSequence: turn, update: await runningUpdate(host) })
+        state.lastTurnSequence = turn
+      }
+
       rememberToolResults(runtime.tools, message, plans)
       const updates = messageUpdates(message, id(index), results,
         { root, omitted: runtime.tools.omitted, plans })
       for (const update of updates) {
-        state = await stageRecord(host, state, { update })
+        state = await stageRecord(host, state, turn === undefined ? { update } : { update, turnSequence: turn })
         const recordId = update.messageId ?? update.toolCallId
         if (typeof recordId === 'string') lastRecord = recordId
       }
     }
+    await endTurn()
     await save(host, finish(state, lastRecord))
   })
+}
+
+/** Whether `message` is something a person said, as against the results of Claude's tool calls. */
+function isPrompt(message: ApiMessage): boolean {
+  return message.role === 'user' && message.content.some((block) => block.type !== 'tool_result')
 }
 
 /**
@@ -463,29 +486,82 @@ function forgetStagedTools(session: string) {
  */
 async function resumeAfterOff(host: Host, request: ShareRequest, root: string, stoppedAt: StopPoint) {
   const { session } = request
-  await assertShareSession(host, request)
-  const since = await messagesSince(host, stoppedAt)
-  await assertShareSession(host, request)
-  const throughRow = await transcriptEnd(host, session)
-  try {
-    // Named by the sequence the thread had reached, so a later pause never reuses an ID.
-    await stageMessages(host, request, root, snapshotMessages(since ?? []),
-      (index) => `paused:${stoppedAt.sequence}:${index}`, (state, lastRecord) => {
-        const resumed: Binding = withExport({ ...state, snapshot: true }, throughRow, lastRecord)
-        delete resumed.stopped
-        return resumed
-      })
-  } finally {
-    forgetStagedTools(session)
-  }
+  const placed = await stageSince(host, shareStaging(host, request), root, stoppedAt, (state) => {
+    const resumed: Binding = { ...state, snapshot: true }
+    delete resumed.stopped
+    return resumed
+  })
   const resumed = await serial(() => load(host, session))
   stateFor(session).binding = resumed
   // Pausing forgot this session's subagents; they record again as an activation would restore them.
   void restoreChildren(host, session, resumed).catch((error) => report(host, error))
-  if (!since) {
+  if (!placed) {
     await host.ui.log("Claude compacted this conversation while Delta was paused, so what was said then isn't in the Delta thread.",
       { to: 'transcript' })
   }
+}
+
+/**
+ * Stage what was said since `point` as records of the session's thread, and save its binding as
+ * `resume` makes it. False when the conversation no longer holds `point`, and then nothing said since
+ * is staged.
+ */
+async function stageSince(
+  host: Host, staging: { session: string; check: () => Promise<void> }, root: string, point: ConversationPoint,
+  resume: (state: Binding) => Binding,
+): Promise<boolean> {
+  await staging.check()
+  // With nothing said at `point` there is no reply to count from, and the whole conversation is new.
+  const since = point.empty ? await host.session.apiMessages() : await messagesSince(host, point)
+  await staging.check()
+  const throughRow = await transcriptEnd(host, staging.session)
+  try {
+    // Named by the sequence the thread had reached, so a later pause never reuses an ID.
+    await stageMessages(host, staging, root, snapshotMessages(since ?? []), (index) => `paused:${point.sequence}:${index}`,
+      (state, lastRecord) => withExport(resume(state), throughRow, lastRecord), true)
+  } finally {
+    forgetStagedTools(staging.session)
+  }
+  return since !== undefined
+}
+
+function shareStaging(host: Host, request: ShareRequest) {
+  return { session: request.session, check: () => assertShareSession(host, request) }
+}
+
+/** What a session's thread is missing after a spell in which this process could not record it. */
+export const UNRECORDED_NOTICE = "What was said while Delta couldn't record this session isn't in the Delta thread."
+
+/** A stop point, or one taken before anything was said, when everything said since is new. */
+type ConversationPoint = StopPoint & { empty?: boolean }
+
+/** Where the conversation stands now, for {@link recordSince}. */
+export async function conversationPoint(host: Host): Promise<{ reply?: string; empty: boolean }> {
+  const messages = await host.session.apiMessages()
+  const reply = messages.findLast((message) => message.role === 'assistant')
+  return { reply: reply && await digest(JSON.stringify(reply)), empty: !messages.length }
+}
+
+/**
+ * Add to a recording session's thread what was said since `point`, while this process could not
+ * record: as a share after /delta pause adds what was said since the pause. `owns` says whether the
+ * session is still the one this was asked for.
+ */
+export async function recordSince(
+  host: Host, session: string, point: { reply?: string; empty: boolean }, owns: () => boolean,
+) {
+  const binding = await serial(() => load(host, session))
+  const check = async () => {
+    if (!owns()) throw new Error('The Claude session changed before its earlier messages were recorded')
+  }
+  const root = boundDirectory(binding) ?? await checkoutRoot(host)
+  // A prompt or reply that arrives meanwhile waits, and is recorded after what it follows.
+  const placed = await whileRowsWait(async () => {
+    const placed = await stageSince(host, { session, check }, root, { ...point, sequence: binding.next }, (state) => state)
+    if (owns()) stateFor(session).binding = await serial(() => load(host, session))
+    return placed
+  })
+  if (!placed) await host.ui.log(UNRECORDED_NOTICE, { to: 'transcript' })
 }
 
 /**
@@ -493,10 +569,8 @@ async function resumeAfterOff(host: Host, request: ShareRequest, root: string, s
  * owner, so a match means the directory is that thread's checkout, not one this session can share.
  */
 export async function joinedBindingAt(host: Host, directory: string): Promise<Binding | undefined> {
-  const keys = await listStoreKeys(host)
-  for (const storeKey of keys) {
-    if (!storeKey.startsWith('session:')) continue
-    const binding = await storedBinding(host, storeKey)
+  for (const session of await savedSessions(host)) {
+    const binding = await storedBinding(host, session)
     if (!binding?.joined || !binding.thread) continue
     if (binding.mounts?.some((mount) => samePath(mount.directory, directory))) return binding
   }
@@ -508,10 +582,7 @@ export async function joinedBindingAt(host: Host, directory: string): Promise<Bi
  */
 async function exportHistory(host: Host, request: ShareRequest, root: string) {
   const { session } = request
-  let release!: () => void
-  snapshotBarrier.gate = new Promise<void>((resolve) => { release = resolve })
-  try {
-    if (snapshotBarrier.inFlight) await new Promise<void>((resolve) => { snapshotBarrier.quiet = resolve })
+  await whileRowsWait(async () => {
     await assertShareSession(host, request)
     // Appends begun after the gate cannot reach the transcript until the snapshot is read.
     setProgress(host, 'Exporting earlier messages…', 'active', [2, 5])
@@ -521,7 +592,7 @@ async function exportHistory(host: Host, request: ShareRequest, root: string) {
     await assertShareSession(host, request)
     setProgress(host, `Exporting ${snapshot.length} earlier messages…`, 'active', [2, 5])
     // Snapshot only the normalized, post-compaction main conversation.
-    await stageMessages(host, request, root, snapshot, (index) => `snapshot:${index}`,
+    await stageMessages(host, shareStaging(host, request), root, snapshot, (index) => `snapshot:${index}`,
       (state, lastRecord) => withExport({ ...state, snapshot: true }, throughRow, lastRecord))
     stateFor(session).binding = await serial(() => load(host, session))
     // The agents that already ran become child threads too. A failure leaves them unrecorded
@@ -530,8 +601,21 @@ async function exportHistory(host: Host, request: ShareRequest, root: string) {
       try { await adoptExistingChildren(host, session) }
       catch (error) { await host.ui.log(`Delta could not record this session's earlier subagents: ${errorText(error)}`, { to: 'transcript' }) }
     }
+  }).finally(() => forgetStagedTools(session))
+}
+
+/**
+ * Run `read`, which reads the conversation and stages it, while new rows wait to be appended: the
+ * transcript then ends where the read does, and a row held meanwhile is recorded live once `read`
+ * has saved the binding it is recorded under.
+ */
+async function whileRowsWait<Result>(read: () => Promise<Result>): Promise<Result> {
+  let release!: () => void
+  snapshotBarrier.gate = new Promise<void>((resolve) => { release = resolve })
+  try {
+    if (snapshotBarrier.inFlight) await new Promise<void>((resolve) => { snapshotBarrier.quiet = resolve })
+    return await read()
   } finally {
-    forgetStagedTools(session)
     release()
     snapshotBarrier.gate = undefined
   }

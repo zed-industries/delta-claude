@@ -502,12 +502,20 @@ function escapeMarkup(text: string): string {
 }
 
 /**
- * Remote items already added to Claude's transcript, each with the fingerprint of what was added,
- * `OMITTED` for a snapshot item left out of Claude's context, `THOUGHT` for a thought settled for the
- * person alone, or `INHERITED` for an item a fork inherited that Claude's transcript already holds.
- * None of the last three is ever added or corrected.
+ * Remote items of a thread already added to Claude's transcript, each with what Claude was shown: the
+ * fingerprint of what was added, `OMITTED` for a snapshot item left out of Claude's context,
+ * `THOUGHT` for a thought settled for the person alone, or `INHERITED` for an item a fork inherited
+ * that Claude's transcript already holds. None of the last three is ever added or corrected.
  */
-export type Ledger = { thread: string; items: Record<string, string> }
+export type Ledger = {
+  readonly thread: string
+  shown(id: string): string | undefined
+  ids(): string[]
+  set(id: string, shown: string): void
+  forget(id: string): void
+  /** Keep what was set and forgotten since the last save. */
+  save(): Promise<void>
+}
 
 export const OMITTED = 'omitted'
 export const THOUGHT = 'thought'
@@ -656,10 +664,12 @@ export class RemoteView {
   endSnapshot() {
     this.snapshotDone = true
     if (this.inheritsFrom) {
-      for (const id of inheritedItems(this.items, this.inheritsFrom)) this.ledger.items[id] ??= INHERITED
+      for (const id of inheritedItems(this.items, this.inheritsFrom)) {
+        if (this.ledger.shown(id) === undefined) this.ledger.set(id, INHERITED)
+      }
     }
     const unseen = [...this.unsettled].flatMap(([id, change]): { id: string; text: string; drawn: boolean; thought?: boolean }[] => {
-      if (!change.quiet || this.ledger.items[id] !== undefined) return []
+      if (!change.quiet || this.ledger.shown(id) !== undefined) return []
       const commentId = keyedComment(id)
       if (commentId !== undefined) {
         const comment = this.comments.get(commentId)
@@ -684,7 +694,7 @@ export class RemoteView {
     const hidden = unseen.filter((entry) => entry.drawn && !entry.thought && !this.tail.has(entry.id))
     this.hidden = hidden.length
     this.hiddenOmitted = hidden.filter(({ id }) => this.omitted.has(id)).length
-    for (const id of Object.keys(this.ledger.items)) {
+    for (const id of this.ledger.ids()) {
       const commentId = keyedComment(id)
       if (commentId === undefined ? !this.items.has(id) : !this.comments.has(commentId))
         this.mark(id, { removed: true, quiet: false })
@@ -711,11 +721,11 @@ export class RemoteView {
     while (!this.settled) {
       const [id, change] = this.unsettled.entries().next().value!
       this.unsettled.delete(id)
-      const known = this.ledger.items[id]
+      const known = this.ledger.shown(id)
       // Claude never read an omitted item or a thought, and has an inherited one in its own transcript, so
       // none gets a row or a correction; a removal forgets it.
       if (known === OMITTED || known === THOUGHT || known === INHERITED || this.omitted.has(id)) {
-        if (known !== undefined && change.removed) delete this.ledger.items[id]
+        if (change.removed) this.ledger.forget(id)
         continue
       }
       const commentId = keyedComment(id)
@@ -787,9 +797,13 @@ export class RemoteView {
 
   /** Record that a row was added to Claude's transcript. */
   commit(row: PendingRow) {
-    for (const id of row.omits ?? []) this.ledger.items[id] = OMITTED
-    if (row.fingerprint) this.ledger.items[row.id] = row.fingerprint
-    else delete this.ledger.items[row.id]
+    for (const id of row.omits ?? []) this.ledger.set(id, OMITTED)
+
+    if (row.fingerprint) {
+      this.ledger.set(row.id, row.fingerprint)
+    } else {
+      this.ledger.forget(row.id)
+    }
   }
 
   private mark(id: string, change: Unsettled) {
@@ -806,8 +820,6 @@ export type RowSink = {
    * or resolves with `deny`, when it is not added.
    */
   append(row: PendingRow): Promise<{ deny?: string }>
-  /** Persist the ledger. */
-  save(ledger: Ledger): Promise<void>
   /** Whether rows must wait, as while Claude's own turn runs or a prompt is entering. */
   held(): boolean
   /** Whether the watch that owns this view is still current; a stopped one adds no more rows. */
@@ -832,7 +844,7 @@ export async function addRows(view: RemoteView, sink: RowSink): Promise<void> {
   const save = async () => {
     if (!unsaved) return
     unsaved = 0
-    try { await sink.save(view.ledger) }
+    try { await view.ledger.save() }
     catch (error) { if (sink.current()) sink.fail(`its record could not be saved (${errorText(error)})`) }
   }
   try {

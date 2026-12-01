@@ -545,21 +545,34 @@ export async function offerOnboarding(
   if (flags.configured || flags.joined || flags.joining || !flags.newToPlugin) return 'skipped'
   const key = `setup-offered:${await env.gitCommonDir() ?? flags.root}`
   if (await store.get(key)) return 'skipped'
-  await store.set(key, true)
-  claimed(key)
+  // A marker that can't be saved only means the offer may come again.
+  let marked = true
+  try {
+    await store.set(key, true)
+  } catch {
+    marked = false
+  }
+  if (marked) claimed(key)
   let unfinished = true
   try {
     const outcome = await askOnboarding(env, interaction)
     unfinished = outcome !== 'settled'
     return outcome === 'unavailable' ? 'unavailable' : 'offered'
   } finally {
-    if (unfinished) await releaseOnboarding(store, key)
+    if (marked && unfinished) await releaseOnboarding(store, key)
   }
 }
 
-/** Clear an onboarding marker whose offer never reached a decision, so it is offered again. */
+/**
+ * Clear an onboarding marker whose offer never reached a decision, so it is offered again. One that
+ * can't be cleared means the offer is not made again in this repository, which is not worth an error.
+ */
 export async function releaseOnboarding(store: OnboardingStore, key: string): Promise<void> {
-  await store.set(key, false)
+  try {
+    await store.set(key, false)
+  } catch {
+    // The marker then stays, as the summary says.
+  }
 }
 
 export const ONBOARDING_QUESTION =

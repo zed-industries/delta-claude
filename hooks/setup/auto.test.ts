@@ -1,14 +1,19 @@
 import { describe, type Engine, expect, test as kitTest, tier } from 'claude-code/testing'
 import {
-  abovePrompt, CHECKOUT, drawBandText, fakeThreads, policy, POLICY, prompt, sessionEnd, sessionStart, shareCommand,
+  abovePrompt, CHECKOUT, CONFIG, drawBandText, fakeThreads, policy, POLICY, prompt, sessionEnd, sessionStart, shareCommand,
   testsWithHeldClockWait, turnComplete, turnStart, typedDelta, userText,
 } from '../testing/fake-thread-commands'
 import { ONBOARDING_DECLINED, ONBOARDING_QUESTION } from './setup'
+import { DELETE_GAP_MS, KEYS_PER_SLICE } from './store-migration'
+import { CLAIM_UNVERIFIED_NOTICE, claimKey } from '../core/claims'
 
 tier('user')
 
 const test = testsWithHeldClockWait(kitTest)
 /** A registered thread's status cannot reach the server while Delta is offline. */
+/** A state file's text, as `core/state-file.ts` saves it. */
+const stateText = (value: unknown) => `${JSON.stringify(value)}\n`
+
 const OFFLINE_STATUS = { operation: 'status', code: 'app_unavailable', message: 'Cannot reach Delta' } as const
 
 /** The status band's drawn tree as text, for asserting what the person sees. */
@@ -29,11 +34,11 @@ function reply(text: string) {
 
 /** Store a recorded session for the fixture's session to resume; `overrides` change any binding field. */
 function seedResumed(fake: ReturnType<typeof fakeThreads>, overrides: Record<string, unknown> = {}) {
-  fake.store.set(`session:${fake.session}`, { session: fake.session, snapshot: true, next: 1, pending: [], ...overrides })
+  fake.setBinding(fake.session, { session: fake.session, snapshot: true, next: 1, pending: [], ...overrides })
 }
 
 function binding(fake: ReturnType<typeof fakeThreads>) {
-  return fake.store.get(`session:${fake.session}`) as any
+  return fake.binding() as any
 }
 
 /** The row the `/clear` command leaves at the start of the session it makes. */
@@ -200,6 +205,10 @@ describe('automatic activation', () => {
   const said = (fake: ReturnType<typeof fakeThreads>) => fake.updates().flatMap((record) =>
     ['user_message', 'agent_message'].includes(record.update?.sessionUpdate)
       ? [[record.update!.sessionUpdate, record.update!.content.map((part: { text: string }) => part.text).join('')]] : [])
+  // Delta drops a reply that names no turn once the thread has had one.
+  const repliesOutsideTurns = (fake: ReturnType<typeof fakeThreads>) => fake.updates().filter((record) =>
+    record.update?.sessionUpdate === 'agent_message' &&
+    !(fake.starts().includes(record.turnSequence!) && fake.finishes().includes(record.turnSequence!)))
 
   test('/delta pause holds through a resume and a failed /delta-share, and /delta-share adds what was said meanwhile', async ($, on) => {
     const fake = fakeThreads(on)
@@ -251,6 +260,7 @@ describe('automatic activation', () => {
       ['user_message', 'after turning back on'],
     ]
     expect(said(fake)).toEqual(resumed)
+    expect(repliesOutsideTurns(fake)).toEqual([])
 
     // Paused again, then a compaction drops the reply it stopped at, so nothing said meanwhile can be placed.
     await $.command.run(typedDelta('pause'))
@@ -259,6 +269,97 @@ describe('automatic activation', () => {
     await runShare($, fake, 'share')
     expect(said(fake)).toEqual(resumed)
     expect(fake.logs.join('\n')).toContain('compacted this conversation while Delta was paused')
+    fake.expectClean()
+  })
+
+  test("a session whose claim can't be confirmed records nothing until it can, then adds what was said meanwhile", async ($, on) => {
+    const fake = fakeThreads(on)
+    fake.files.set(POLICY, policy('private', 'org-1'))
+    await startAuto($, fake)
+    await turn($, fake, 'native-before', 'before')
+    fake.messages = [userText('before'), reply('answer before')]
+    await $.session.end(sessionEnd(fake.session))
+
+    // The store can't be listed, so this process can't tell whether another one records the session.
+    fake.storeKeysError = 'store file is unreadable'
+    await startAuto($, fake, 'resume')
+    expect(await drawBandText($)).toContain('Not syncing yet')
+    const next = binding(fake).next
+    fake.turns = 2
+    await turn($, fake, 'native-during', 'said meanwhile')
+    fake.messages = [...fake.messages, userText('said meanwhile'), reply('reply meanwhile')]
+    expect(binding(fake).next).toBe(next)
+    expect(said(fake)).toEqual([['user_message', 'before']])
+    expect(fake.logs.join('\n')).not.toContain(fake.storeKeysError)
+
+    // The catch-up is held as it reads the conversation, and a prompt arrives meanwhile.
+    let release!: () => void
+    fake.holdConversationRead = new Promise<void>((resolve) => { release = resolve })
+    // The watcher the claim's activation starts is slow to go live, so the prompt's turn starts first.
+    let goLive!: () => void
+    fake.holdLive = new Promise<void>((resolve) => { goLive = resolve })
+    fake.storeKeysError = undefined
+    await fake.advance(30_000)
+    expect(fake.holdConversationRead).toBeUndefined()
+    const after = turn($, fake, 'native-after', 'after')
+    await fake.settle()
+    // Once the catch-up has saved, the binding is read again before its end mark is dropped. Rows
+    // that wait for the catch-up are recorded meanwhile, and that later save must not undo them.
+    let reads = 0
+    let reread!: () => void
+    const rereading = new Promise<void>((resolve) => { reread = resolve })
+    fake.holdStoreGet = (storeKey) =>
+      storeKey === `session:${fake.session}` && binding(fake).next > next && ++reads === 2 ? rereading : undefined
+    release()
+    await fake.settle()
+    reread()
+    await fake.settle()
+    goLive()
+    await after
+    await fake.settle()
+    fake.holdStoreGet = undefined
+    expect(await drawBandText($)).not.toContain('Not syncing yet')
+    expect(said(fake)).toEqual([
+      ['user_message', 'before'],
+      ['user_message', 'said meanwhile'],
+      ['agent_message', 'reply meanwhile'],
+      ['user_message', 'after'],
+    ])
+    expect(repliesOutsideTurns(fake)).toEqual([])
+    expect(fake.aborts).toEqual([])
+    fake.expectClean()
+  })
+
+  test('a session waits for another process to finish with its saved state, then records', async ($, on) => {
+    const fake = fakeThreads(on)
+    fake.files.set(POLICY, policy('private', 'org-1'))
+    await startAuto($, fake)
+    await turn($, fake, 'native-before', 'before')
+    await $.session.end(sessionEnd(fake.session))
+
+    const other = { pid: 77, started: 'Tue Jan  2 00:00:00 2024' }
+    fake.processes.push(other)
+    const upkeep = `${claimKey(fake.session, other)}:upkeep`
+    fake.store.set(upkeep, { ...other, upkeep: true })
+    await startAuto($, fake, 'resume')
+    expect(await drawBandText($)).toContain('Not syncing yet')
+    // Nothing had been said when the wait began, so there is no reply to count from: all of it is new.
+    expect(fake.messages).toEqual([])
+    fake.turns = 2
+    await turn($, fake, 'native-during', 'said meanwhile')
+    fake.messages = [userText('said meanwhile'), reply('reply meanwhile')]
+
+    fake.store.delete(upkeep)
+    await fake.advance(30_000)
+    await fake.settle()
+    await turn($, fake, 'native-after', 'after')
+    expect(said(fake)).toEqual([
+      ['user_message', 'before'],
+      ['user_message', 'said meanwhile'],
+      ['agent_message', 'reply meanwhile'],
+      ['user_message', 'after'],
+    ])
+    expect(fake.logs.join('\n')).not.toContain("isn't in the Delta thread")
     fake.expectClean()
   })
 
@@ -275,7 +376,7 @@ describe('automatic activation', () => {
     const fake = fakeThreads(on)
     fake.files.set(POLICY, policy('private', 'org-1'))
     // A saved binding may be an earlier share, a pending join, or a resume; activation never replaces it.
-    fake.store.set(`session:${fake.session}`, { session: fake.session, snapshot: true, next: 4, pending: [], thread: 'existing-thread' })
+    fake.setBinding(fake.session, { session: fake.session, snapshot: true, next: 4, pending: [], thread: 'existing-thread' })
     await startAuto($, fake)
     expect(fake.server.thread).toBeUndefined()
     expect(fake.operations()).not.toContain('create')
@@ -306,7 +407,7 @@ describe('automatic activation', () => {
     await fake.advance(0)
     await fake.settle()
     // The decision is still pending: nothing is staged, so an unfixed session would drop what follows.
-    expect(fake.store.get(`session:${fake.session}`)).toBeUndefined()
+    expect(fake.binding()).toBeUndefined()
 
     const submitted = $.prompt.submit(prompt('first'))
     const appended = $.session.append({
@@ -645,7 +746,7 @@ describe('offline recording', () => {
     expect((await $.prompt.submit(prompt('one'))).drop).toBeUndefined()
     await $.turn.start(turnStart('native-nonretry'))
     await fake.settle()
-    expect((fake.store.get(`session:${fake.session}`) as any).pending.length).toBeGreaterThan(0)
+    expect((fake.binding() as any).pending.length).toBeGreaterThan(0)
     // A delivery pause stops delivery, not Claude: the next prompt retries and is accepted.
     expect((await $.prompt.submit(prompt('next'))).drop).toBeUndefined()
     await fake.settle()
@@ -988,12 +1089,366 @@ describe('store retention', () => {
     await $.session.start(sessionStart)
     await fake.settle()
     await fake.advance(0)
+    await fake.advanceUntil(() => !store.has('appended:partial-setup'), DELETE_GAP_MS)
     await fake.settle()
     const keys = [...store.keys()]
     expect(keys).not.toContain('session:expired')
     expect(keys).not.toContain('appended:expired')
+    expect(fake.binding('expired')).toBeUndefined()
     // Never a binding without an end marker, one within the horizon, or one something still needs.
-    for (const id of ['live', 'marked-recent', 'keeper', 'captured', 'joining', 'partial-setup']) expect(keys).toContain(`session:${id}`)
+    for (const id of ['live', 'marked-recent']) expect(keys).toContain(`session:${id}`)
+    // One that ended long ago and is still needed leaves the store for its folder.
+    for (const id of ['keeper', 'captured', 'joining', 'partial-setup']) {
+      expect(keys).not.toContain(`session:${id}`)
+      expect(fake.saved(id, 'binding')).toMatchObject({ session: id })
+    }
+    fake.expectClean()
+  })
+
+  test("an unused session's keys are moved to its folder, and one in use keeps them", async ($, on) => {
+    const fake = fakeThreads(on)
+    const store = fake.store as Map<string, unknown>
+    const week = 7 * 24 * 60 * 60 * 1000
+    // Each is needed still, so pruning leaves it.
+    const needed = { captureFailure: 'disk full' }
+    seedEnded(store, 'idle', needed)
+    store.set('child:idle:agent-1', { session: 'idle', agentId: 'agent-1', next: 3, pending: [] })
+    store.set('appended:idle', { thread: 't', items: { 'item-a': 'shown-a', 'item-b': 'omitted' } })
+    store.set('drawn:idle:row-1', 'item-a')
+    store.set('drawn:idle:row-2', { echo: true })
+    // Killed before its end was marked, with a transcript last written long ago.
+    seedEnded(store, 'killed', { ...needed, endedAt: undefined, transcript: '/transcripts/killed.jsonl' })
+    fake.files.set('/transcripts/killed.jsonl', '{}\n')
+    fake.modified.set('/transcripts/killed.jsonl', -2 * week)
+    seedEnded(store, 'written-lately', { ...needed, transcript: '/transcripts/lately.jsonl' })
+    fake.files.set('/transcripts/lately.jsonl', '{}\n')
+    fake.modified.set('/transcripts/lately.jsonl', 0)
+    seedEnded(store, 'no-sign', { endedAt: undefined })
+    const hour = 60 * 60 * 1000
+    // An end mark is dropped by a resume, so a marked session needs only a short wait.
+    seedEnded(store, 'ended-today', { endedAt: -2 * hour, transcript: '/transcripts/today.jsonl' })
+    fake.files.set('/transcripts/today.jsonl', '{}\n')
+    fake.modified.set('/transcripts/today.jsonl', -2 * hour)
+    seedEnded(store, 'ending', { endedAt: -hour / 2 })
+    // Without a mark it may be open in an earlier version's process, however long since its last write.
+    seedEnded(store, 'unmarked-today', { endedAt: undefined, transcript: '/transcripts/unmarked.jsonl' })
+    fake.files.set('/transcripts/unmarked.jsonl', '{}\n')
+    fake.modified.set('/transcripts/unmarked.jsonl', -2 * hour)
+    // Open in another Claude process.
+    seedEnded(store, 'claimed', needed)
+    fake.processes.push({ pid: 5151, started: 'Mon Jan  1 00:00:01 2024' })
+    store.set('owner:claimed:5151:Mon-Jan-1-00-00-01-2024', { pid: 5151, started: 'Mon Jan  1 00:00:01 2024' })
+    // Opened in that process once this run had listed the claims.
+    seedEnded(store, 'claimed-late', needed)
+    fake.afterStoreSet = (storeKey) => {
+      if (!storeKey.includes(':upkeep')) return
+      store.set('owner:claimed-late:5151:Mon-Jan-1-00-00-01-2024', { pid: 5151, started: 'Mon Jan  1 00:00:01 2024' })
+      // A process killed as it moved a session left its claim on it, which holds nobody off for long.
+      if (store.has('session:killed')) store.set('owner:killed:999:gone:upkeep', { pid: 999, started: 'gone', upkeep: true })
+    }
+    // Saved to files by this version since, which is newer than what its key holds.
+    seedEnded(store, 'saved-since', needed)
+    const sinceSaved = { session: 'saved-since', next: 9, acknowledged: 8, endedAt: -2 * week }
+    fake.files.set(`${CONFIG}/delta-plugin/sessions/saved-since/binding`, stateText(sinceSaved))
+    // Its binding's files hold no whole copy, as when a pass was killed writing the first.
+    seedEnded(store, 'cut-short', needed)
+    fake.files.set(`${CONFIG}/delta-plugin/sessions/cut-short/binding`, 'cut sh')
+    await $.session.start(sessionStart)
+    await fake.settle()
+    await fake.advance(0)
+    const moved = ['idle', 'killed', 'ended-today', 'saved-since', 'cut-short']
+    await fake.advanceUntil(() => ![...store.keys()].some((storeKey) => moved.some((id) => storeKey.includes(`:${id}`))), DELETE_GAP_MS)
+    await fake.settle()
+
+    const keys = [...store.keys()]
+    expect(fake.saved('cut-short', 'binding')).toMatchObject({ session: 'cut-short', captureFailure: 'disk full' })
+    for (const id of moved) expect(keys.filter((storeKey) => storeKey.includes(`:${id}`))).toEqual([])
+    expect(fake.saved('idle', 'binding')).toEqual(expect.objectContaining({ session: 'idle', captureFailure: 'disk full' }))
+    expect(fake.ledger('idle')).toEqual({ thread: 't', items: { 'item-a': 'shown-a', 'item-b': 'omitted' } })
+    expect(fake.saved('idle', 'children/agent-1')).toEqual({ session: 'idle', agentId: 'agent-1', next: 3, pending: [] })
+    expect(fake.files.get(`${CONFIG}/delta-plugin/sessions/idle/rows-0`)).toBe('row-1\titem-a\nrow-2\t\n')
+    expect(fake.saved('killed', 'binding')).toMatchObject({ session: 'killed' })
+    expect(fake.saved('saved-since', 'binding')).toEqual(sinceSaved)
+    // Each session was claimed only while it was moved.
+    expect(keys.filter((storeKey) => storeKey.includes(':upkeep'))).toEqual([])
+    for (const id of ['written-lately', 'no-sign', 'ending', 'unmarked-today', 'claimed', 'claimed-late']) {
+      expect(keys).toContain(`session:${id}`)
+      expect(keys).toContain(`appended:${id}`)
+      expect(fake.saved(id, 'binding')).toBeUndefined()
+    }
+    fake.expectClean()
+  })
+
+  test('a key stays in the store when its file cannot be written', async ($, on) => {
+    const fake = fakeThreads(on)
+    const store = fake.store as Map<string, unknown>
+    seedEnded(store, 'unwritten', { captureFailure: 'disk full' })
+    fake.failStoreSet = true
+    await $.session.start(sessionStart)
+    await fake.settle()
+    await fake.advance(0)
+    await fake.advanceUntil(() => fake.debugLogs.some((log) => log.includes('session unwritten')), DELETE_GAP_MS)
+    await fake.settle()
+    expect(store.get('session:unwritten')).toMatchObject({ session: 'unwritten' })
+    expect(store.has('appended:unwritten')).toBe(true)
+    expect(fake.debugLogs.join('\n')).toContain('could not move the saved state of session unwritten')
+    fake.expectClean()
+  })
+
+  test('keys are moved a slice at a time, part-way through a session if need be, until none is left', async ($, on) => {
+    const fake = fakeThreads(on)
+    const store = fake.store as Map<string, unknown>
+    seedEnded(store, 'long', { captureFailure: 'disk full' })
+    const rows = KEYS_PER_SLICE + 30
+    for (let index = 0; index < rows; index++) store.set(`drawn:long:row-${index}`, `item-${index}`)
+    seedEnded(store, 'other', { captureFailure: 'disk full' })
+    const left = () => [...store.keys()].filter((storeKey) => /^(session|appended|drawn):(long|other)/.test(storeKey)).length
+    await $.session.start(sessionStart)
+    await fake.settle()
+    await fake.advance(0)
+    await fake.settle()
+    // Each delete is followed by a wait, so that other processes can write the store between them.
+    const before = left()
+    expect(before).toBeGreaterThan(rows)
+    await fake.advance(DELETE_GAP_MS)
+    expect(left()).toBe(before - 1)
+
+    await fake.advanceUntil(() => left() === 0, DELETE_GAP_MS)
+    await fake.settle()
+    // The first slice ended among the session's rows, and the next added the rest to the same log.
+    expect(fake.files.get(`${CONFIG}/delta-plugin/sessions/long/rows-0`)!.split('\n').length - 1).toBe(rows)
+    expect(fake.saved('other', 'binding')).toMatchObject({ session: 'other' })
+    fake.expectClean()
+  })
+
+  test("another process's fresh mark keeps this one off sessions that are not its own", async ($, on) => {
+    const fake = fakeThreads(on)
+    const store = fake.store as Map<string, unknown>
+    seedEnded(store, 'old', { captureFailure: 'disk full' })
+    const mark = `${CONFIG}/delta-plugin/sessions/migrating`
+    fake.files.set(mark, '0 another-process\n')
+    await $.session.start(sessionStart)
+    await fake.settle()
+    await fake.advance(DELETE_GAP_MS)
+    expect(store.has('session:old')).toBe(true)
+    expect(fake.files.get(mark)).toBe('0 another-process\n')
+
+    // A process that stopped leaves a mark that goes stale, and this one then takes over.
+    await fake.advance(60 * 1000)
+    await fake.advanceUntil(() => !store.has('appended:old'), DELETE_GAP_MS)
+    await fake.settle()
+    expect(fake.saved('old', 'binding')).toMatchObject({ session: 'old' })
+    expect(fake.files.get(mark)).not.toBe('0 another-process\n')
+    fake.expectClean()
+  })
+
+  test('a share a full store has no room to claim is refused, and goes through once moving keys has made room', async ($, on) => {
+    const fake = fakeThreads(on)
+    const store = fake.store as Map<string, unknown>
+    seedEnded(store, 'old', { captureFailure: 'disk full' })
+    // Full until the last of the old session's keys is deleted.
+    fake.storeFull = () => store.has('appended:old')
+    await startAuto($, fake)
+    const claims = () => [...store.keys()].filter((storeKey) => storeKey.startsWith(`owner:${fake.session}:`))
+
+    // No other process could see the claim, so nothing is created for the session.
+    expect(await fake.share($)).toBe(CLAIM_UNVERIFIED_NOTICE)
+    expect(fake.debugLogs.join('\n')).toContain('could not write its claim')
+    expect(fake.operations()).not.toContain('create')
+    expect((await $.prompt.submit(prompt('Claude still works'))).drop).toBeUndefined()
+
+    await fake.advanceUntil(() => !store.has('appended:old'), DELETE_GAP_MS)
+    expect(await fake.share($)).not.toBe(CLAIM_UNVERIFIED_NOTICE)
+    expect(fake.server.thread).toBe(fake.threadId)
+    expect(claims()).toHaveLength(1)
+    await $.session.end(sessionEnd(fake.session))
+    expect(claims()).toEqual([])
+    fake.expectClean()
+  })
+
+  test('a new automatic session a full store has no room to claim starts recording once there is room', async ($, on) => {
+    const fake = fakeThreads(on)
+    fake.files.set(POLICY, policy('private', 'org-1'))
+    const store = fake.store as Map<string, unknown>
+    seedEnded(store, 'old', { captureFailure: 'disk full' })
+    fake.storeFull = () => store.has('appended:old')
+    await startAuto($, fake)
+    expect(fake.operations()).not.toContain('create')
+    expect(await drawBandText($)).toContain('Not syncing yet')
+
+    await fake.advanceUntil(() => !store.has('appended:old'), DELETE_GAP_MS)
+    await fake.advance(30_000)
+    await fake.settle()
+    expect(fake.server.thread).toBe(fake.threadId)
+    expect(await drawBandText($)).not.toContain('Not syncing yet')
+    fake.expectClean()
+  })
+
+  test('a paused session still moves keys out of a full store', async ($, on) => {
+    const fake = fakeThreads(on)
+    const store = fake.store as Map<string, unknown>
+    await startAuto($, fake)
+    await fake.share($)
+    await $.command.run(typedDelta('pause'))
+    await fake.settle()
+    await $.session.end(sessionEnd(fake.session))
+
+    seedEnded(store, 'old', { captureFailure: 'disk full' })
+    fake.storeFull = () => store.has('appended:old')
+    await startAuto($, fake, 'resume')
+    await fake.advanceUntil(() => !store.has('appended:old'), DELETE_GAP_MS)
+    expect(fake.saved('old', 'binding')).toMatchObject({ session: 'old', captureFailure: 'disk full' })
+    await $.session.end(sessionEnd(fake.session))
+    fake.expectClean()
+  })
+
+  test('keys are moved although pruning failed', async ($, on) => {
+    const fake = fakeThreads(on)
+    const store = fake.store as Map<string, unknown>
+    seedEnded(store, 'old', { captureFailure: 'disk full' })
+    // Pruning reads every claim to drop those of processes that are gone, and this one cannot be read.
+    store.set('owner:elsewhere:1-1', { pid: 1, startedAt: 1 })
+    fake.holdStoreGet = (storeKey) => storeKey === 'owner:elsewhere:1-1' ? Promise.reject(new Error('store busy')) : undefined
+    await $.session.start(sessionStart)
+    await fake.advanceUntil(() => !store.has('appended:old'), DELETE_GAP_MS)
+    expect(fake.debugLogs.join('\n')).toContain('could not clean up old recordings')
+    await $.session.end(sessionEnd(fake.session))
+    fake.expectClean()
+  })
+
+  test('a session Claude can no longer resume loses its folder and its outbox, unless it has records to deliver', async ($, on) => {
+    const fake = fakeThreads(on)
+    const day = 24 * 60 * 60 * 1000
+    const sessionsRoot = `${CONFIG}/delta-plugin/sessions`
+    const outbox = `${CONFIG}/delta-plugin/outbox`
+    const seed = async (id: string, binding: Record<string, unknown>, records: number[]) => {
+      const saved = { session: id, thread: 't', snapshot: true, next: 3, acknowledged: 2, endedAt: -31 * day, ...binding }
+      fake.files.set(`${sessionsRoot}/${id}/binding`, stateText(saved))
+      fake.files.set(`${sessionsRoot}/${id}/ledger-t-0`, 'item-a\tshown-a\n')
+      for (const sequence of records) fake.files.set(`${outbox}/${binding.producer ?? id}/${sequence}-0.json`, '{}\n')
+    }
+    const left = (folder: string) => [...fake.files.keys()].filter((path) => path.startsWith(`${folder}/`)).map((path) => path.slice(folder.length + 1))
+    // Every record below counts as delivered or as the session's own to lose.
+    fake.server.next = 100
+
+    await seed('expired', { children: ['agent-1'] }, [2])
+    fake.files.set(`${sessionsRoot}/expired/children/agent-1`, stateText({ session: 'expired', agentId: 'agent-1', next: 2, acknowledged: 1 }))
+    fake.files.set(`${sessionsRoot}/expired/rows-0`, 'row-1\titem-a\n')
+    fake.files.set(`${outbox}/expired-agent-1/1-0.json`, '{}\n')
+    await seed('undelivered', { acknowledged: 1 }, [1, 2])
+    await seed('child-undelivered', { children: ['agent-1'] }, [])
+    fake.files.set(`${sessionsRoot}/child-undelivered/children/agent-1`, stateText({ session: 'child-undelivered', agentId: 'agent-1', next: 3, acknowledged: 1 }))
+    fake.files.set(`${outbox}/child-undelivered-agent-1/1-0.json`, '{}\n')
+    fake.files.set(`${outbox}/child-undelivered-agent-1/2-0.json`, '{}\n')
+    await seed('ended-days-ago', { endedAt: -2 * day }, [1, 2])
+    await seed('ended-today', { endedAt: -day / 2 }, [1, 2])
+    await seed('unmarked', { endedAt: undefined }, [1, 2])
+    // Killed long ago: no end mark, and nothing in its folder written since.
+    await seed('unmarked-long-ago', { endedAt: undefined }, [2])
+    for (const name of ['binding', 'ledger-t-0']) fake.modified.set(`${sessionsRoot}/unmarked-long-ago/${name}`, -31 * day)
+    // Claude still has these transcripts, one where the binding says and one moved to another project.
+    await seed('transcript-kept', { transcript: '/elsewhere/transcript-kept.jsonl' }, [2])
+    fake.files.set('/elsewhere/transcript-kept.jsonl', '{}\n')
+    await seed('transcript-moved', { transcript: '/gone/transcript-moved.jsonl' }, [2])
+    fake.files.set(`${CONFIG}/projects/another-project/transcript-moved.jsonl`, '{}\n')
+    // The conversation moved on with records still to deliver, which its continuation now holds.
+    await seed('continued', { continuedIn: 'heir', acknowledged: 1 }, [])
+    await seed('heir', { producer: 'continued', acknowledged: 1, endedAt: -2 * day }, [1, 2])
+    // Its subagent's binding can't be read, and only that binding could deliver the subagent's record.
+    await seed('torn-child', { children: ['agent-1'] }, [])
+    fake.files.set(`${sessionsRoot}/torn-child/children/agent-1`, 'cut sho')
+    fake.files.set(`${outbox}/torn-child-agent-1/1-0.json`, '{}\n')
+    // Marked as continued, but the session it continued in never saved a binding for the records.
+    await seed('unadopted', { continuedIn: 'never-saved', acknowledged: 1 }, [2])
+    // Its own binding can't be read, with a record staged.
+    fake.files.set(`${sessionsRoot}/torn/binding`, 'cut sho')
+    fake.modified.set(`${sessionsRoot}/torn/binding`, -31 * day)
+    fake.files.set(`${outbox}/torn/1-0.json`, '{}\n')
+    // Open in another Claude process, whatever its binding says.
+    await seed('claimed', {}, [2])
+    fake.processes.push({ pid: 7, started: 'Mon Jan  1 00:00:00 2024' })
+    fake.store.set(claimKey('claimed', fake.processes[1]!), fake.processes[1]!)
+    // Opened in another Claude process once this pass had listed the claims.
+    await seed('claimed-late', {}, [2])
+    fake.afterStoreSet = (storeKey) => {
+      if (storeKey.includes(':upkeep')) fake.store.set(claimKey('claimed-late', fake.processes[1]!), fake.processes[1]!)
+    }
+    // Stopped recording, which leaves a binding file that holds nothing.
+    for (const [id, written] of [['cleared', -31 * day], ['cleared-lately', -day]] as const) {
+      fake.files.set(`${sessionsRoot}/${id}/binding`, stateText(null))
+      fake.modified.set(`${sessionsRoot}/${id}/binding`, written)
+    }
+
+    await $.session.start(sessionStart)
+    await fake.settle()
+    await fake.advance(0)
+    await fake.settleUntil(() => !fake.files.has(`${sessionsRoot}/cleared/binding`))
+    await fake.settle()
+
+    for (const gone of [
+      `${sessionsRoot}/expired`, `${outbox}/expired`, `${outbox}/expired-agent-1`, `${sessionsRoot}/continued`, `${sessionsRoot}/cleared`,
+      `${sessionsRoot}/unmarked-long-ago`, `${outbox}/unmarked-long-ago`,
+    ]) {
+      expect(left(gone)).toEqual([])
+    }
+    // Records Delta acknowledged go a day after the end; those it has not stay, and keep the session.
+    expect(left(`${outbox}/undelivered`)).toEqual(['2-0.json'])
+    expect(left(`${outbox}/child-undelivered-agent-1`)).toEqual(['2-0.json'])
+    expect(left(`${outbox}/ended-days-ago`)).toEqual([])
+    expect(left(`${outbox}/continued`)).toEqual(['2-0.json'])
+    expect(left(`${outbox}/torn-child-agent-1`)).toEqual(['1-0.json'])
+    expect(left(`${outbox}/unadopted`)).toEqual(['2-0.json'])
+    expect(left(`${sessionsRoot}/torn`)).toEqual(['binding'])
+    for (const kept of ['ended-today', 'unmarked', 'claimed']) expect(left(`${outbox}/${kept}`)).not.toEqual([])
+    for (const kept of [
+      'undelivered', 'child-undelivered', 'ended-days-ago', 'ended-today', 'unmarked', 'heir', 'claimed', 'claimed-late', 'cleared-lately',
+      'transcript-kept', 'transcript-moved', 'torn-child', 'unadopted',
+    ]) {
+      expect(left(`${sessionsRoot}/${kept}`)).toContain('binding')
+    }
+    fake.expectClean()
+  })
+
+  test("sessions are kept for as long as Claude keeps transcripts, and while where it keeps them can't be told", async ($, on) => {
+    const fake = fakeThreads(on)
+    const day = 24 * 60 * 60 * 1000
+    const folder = (id: string) => `${CONFIG}/delta-plugin/sessions/${id}`
+    const seed = async (id: string, endedAt: number) => {
+      fake.files.set(`${folder(id)}/binding`, stateText({ session: id, thread: 't', snapshot: true, next: 1, acknowledged: 0, endedAt }))
+    }
+    await seed('within', -60 * day)
+    await seed('past', -91 * day)
+    fake.cleanupPeriodDays = 90
+
+    const restart = async () => {
+      await $.session.end(sessionEnd(fake.session))
+      await $.session.start(sessionStart)
+      await fake.settle()
+      await fake.advance(0)
+      await fake.settle()
+    }
+    // Where Claude Code says the transcript is; an earlier version does not say, and the path is worked out.
+    if (fake.saysTranscriptPath) {
+      // Not a path this plugin knows how to find other transcripts beside.
+      fake.transcriptPath = `/transcripts/${fake.session}.jsonl`
+      await restart()
+      expect(fake.files.has(`${folder('past')}/binding`)).toBe(true)
+      fake.transcriptPath = `${CONFIG}/projects/project/another-name.jsonl`
+      await restart()
+      expect(fake.files.has(`${folder('past')}/binding`)).toBe(true)
+      fake.transcriptPath = undefined
+    }
+    fake.unlistable.add(`${CONFIG}/projects`)
+    await restart()
+    expect(fake.files.has(`${folder('past')}/binding`)).toBe(true)
+
+    fake.unlistable.clear()
+    await $.session.end(sessionEnd(fake.session))
+    await $.session.start(sessionStart)
+    await fake.settle()
+    await fake.advance(0)
+    await fake.settleUntil(() => !fake.files.has(`${folder('past')}/binding`))
+    expect(fake.files.has(`${folder('within')}/binding`)).toBe(true)
     fake.expectClean()
   })
 
@@ -1162,7 +1617,7 @@ describe('setup dialogs and notices', () => {
     expect(binding(fake)).toMatchObject({ url: `https://delta.dev/join/${fake.shareId}` })
     // Keeping the audience of a thread whose audience Delta never reported, as after an interrupted
     // invitation, reconnects it without publishing it to the team.
-    fake.store.set(`session:${fake.session}`, { ...binding(fake), visibility: undefined })
+    fake.setBinding(fake.session, { ...binding(fake), visibility: undefined })
     fake.answerQuestion = (question: any) =>
       ({ result: { answers: { [question.questions[0].question]: 'Keep current sharing' } } })
     await runShare($, fake, 'share')
@@ -1176,10 +1631,12 @@ describe('setup dialogs and notices', () => {
     fake.answerQuestion = (question: any) =>
       ({ result: { answers: { [question.questions[0].question]: 'Just me (sync privately)' } } })
     await startAuto($, fake)
-    fake.storeKeysError = 'permission denied reading the store'
+    // The share's claim is checked with one listing; the lookup of joined checkouts is the next.
+    let listings = 0
+    Object.defineProperty(fake, 'storeKeysError', { get: () => listings++ ? 'permission denied reading the store' : undefined })
     await runShare($, fake, 'share')
 
-    expect(fake.logs.join('\n')).toContain(fake.storeKeysError)
+    expect(fake.logs.join('\n')).toContain('permission denied reading the store')
     expect(fake.exports).toBe(0)
     expect(fake.operations()).not.toContain('create')
     fake.expectClean()
