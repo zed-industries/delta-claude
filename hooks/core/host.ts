@@ -29,8 +29,9 @@ export type Host = {
     setAdditionalDirectoriesClaudeMd(): Promise<unknown>
     userProfile(): Promise<string | undefined>
   }
-  fs: Pick<EngineInterface['fs'], 'exists' | 'list' | 'stat' | 'write'> & {
+  fs: Pick<EngineInterface['fs'], 'exists' | 'list' | 'stat'> & {
     read(path: string): Promise<string>
+    write(path: string, text: string): Promise<void>
   }
   http: Pick<EngineInterface['http'], 'fetch'>
   model: Pick<EngineInterface['model'], 'complete'>
@@ -47,7 +48,11 @@ export type Host = {
     /** A subagent's conversation as API messages. */
     agentApiMessages(agentId: string): Promise<SessionMessagesApiResult>
   }
-  store: Pick<EngineInterface['store'], 'delete' | 'get' | 'keys' | 'set'>
+  store: Pick<EngineInterface['store'], 'keys'> & {
+    delete(key: string): Promise<void>
+    get(key: string): Promise<unknown>
+    set(key: string, value: unknown): Promise<void>
+  }
   tool: {
     /** Stop a background subagent, as the `TaskStop` tool does. */
     stopTask(taskId: string): Promise<unknown>

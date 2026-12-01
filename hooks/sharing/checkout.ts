@@ -72,7 +72,9 @@ export async function mountCheckout(
 
 /** Observe grants Desktop sends through flag settings instead of raising `DirectoryAdded`. */
 export async function observeDesktopDirectories(host: Host, event: HookEvent<'settings.read'>) {
-  if (event.source !== undefined || await host.env.entrypoint() !== 'claude-desktop') return
+  // Older Claude Code versions raise settings.read without exposing its layers.
+  if (event.source !== undefined || !('layers' in event) || !Array.isArray(event.layers) ||
+      await host.env.entrypoint() !== 'claude-desktop') return
   const session = await host.session.id()
   const runtime = stateFor(session)
   const { granted, added } = desktopGrantChanges(event.layers, runtime.desktopDirectoryGrants)
@@ -88,8 +90,10 @@ export async function observeDesktopDirectories(host: Host, event: HookEvent<'se
 }
 
 /** Only changes to the host's flag layer count; the first snapshot is a baseline. */
-export function desktopGrantChanges(layers: HookEvent<'settings.read'>['layers'], previous?: readonly string[]) {
-  const permissions = layers.find((layer) => layer.source === 'flag')?.settings.permissions
+export function desktopGrantChanges(layers: readonly unknown[], previous?: readonly string[]) {
+  const flag = layers.find((layer) => isJsonObject(layer) && layer.source === 'flag')
+  const settings = isJsonObject(flag) ? flag.settings : undefined
+  const permissions = isJsonObject(settings) ? settings.permissions : undefined
   const directories = isJsonObject(permissions) ? permissions.additionalDirectories : undefined
   const granted = Array.isArray(directories) ? directories.filter(isAbsolutePath) : []
   const added = previous ? granted.filter((path) => !previous.some((existing) => samePath(existing, path))) : []

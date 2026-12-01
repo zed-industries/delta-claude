@@ -1,5 +1,11 @@
 import { expect, test } from 'claude-code/testing'
-import { desktopGrantChanges } from './checkout'
+import type { Host } from '../core/host'
+import { desktopGrantChanges, observeDesktopDirectories } from './checkout'
+
+test('a settings read from a host without layers does not query the session', async () => {
+  // The old engine omits layers. An empty host makes any attempted engine call fail this test.
+  await observeDesktopDirectories({} as Host, {} as Parameters<typeof observeDesktopDirectories>[1])
+})
 
 test('Desktop records new flag grants, not pre-existing or configured directories', () => {
   const settings = (additionalDirectories: unknown[]) => [
