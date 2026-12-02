@@ -32,7 +32,7 @@ const RELEASE_POLL_MS = 100
 const MOUNT_BUDGET_MS = 10_000
 
 /** Reuse a checkout already bound on this machine, or create a new local worktree identity. */
-async function checkoutReference(
+export async function checkoutReference(
   host: Host, directory: string, check?: () => Promise<void>, session?: string,
 ): Promise<string> {
   const pending = session && await serial(() => load(host, session)).then((binding) => binding.pendingWorktree)

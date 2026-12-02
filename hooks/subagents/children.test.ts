@@ -423,6 +423,36 @@ describe('subagents', () => {
 })
 
 describe('isolated subagents', () => {
+  test('a restarted subagent retries a lost attach receipt with the same worktree', async ($, on) => {
+    const fake = await sharedSession($, on)
+    await mainTurn($, 'main')
+    const agentId = await spawn($)
+    const worktree = `${CHECKOUT}/.claude/worktrees/agent-${agentId}`
+    fake.worktreeDirectories.add(worktree)
+    fake.cwd = worktree
+    fake.commandFault = {
+      operation: 'attach', after: true, retryable: true, code: 'app_unavailable', message: 'lost reply',
+    }
+    await $.turn.start({ ...turnStart('interrupted'), agentId } as never)
+    await fake.settle()
+    const child = fake.server.subagents.get(agentId)!
+    const attached = child.checkout
+    expect(attached?.directory).toBe(worktree)
+    expect(fake.activeCheckouts.has(worktree)).toBe(false)
+
+    await $.session.end(sessionEnd(fake.session))
+    fake.commandFault = undefined
+    fake.cwd = CHECKOUT
+    await $.session.start(sessionStart)
+    await fake.settle()
+    const attempts = fake.commands.filter((argv) => argv.includes('attach') && argv.includes(child.thread))
+    expect(attempts).toHaveLength(2)
+    expect(attempts[1]).toEqual(attempts[0])
+    expect(child.checkout).toEqual(attached)
+    expect(fake.childRecords(agentId).map((record) => record.update?.state)).toEqual(['running', 'idle'])
+    fake.expectClean()
+  })
+
   test("an isolated subagent records Claude's worktree as its own checkout while each run goes on", async ($, on) => {
     const fake = await sharedSession($, on)
     await mainTurn($, 'main')
