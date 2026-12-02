@@ -44,6 +44,8 @@ export type ChildBinding = {
   directories?: string[]
   /** A checkout of the child's own, such as an isolated worktree, attached while the child runs there. */
   checkout?: string
+  /** Saved before attaching so a retry uses the same worktree even before its first mount. */
+  pendingCheckoutReference?: string
   checkoutReference?: string
   /**
    * Found running when the session started recording: its transcript is recorded whole when this run

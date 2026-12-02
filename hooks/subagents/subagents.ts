@@ -15,9 +15,9 @@ import {
 } from '../recording/delivery'
 import { deliveryRetryDelay } from '../recording/delivery-policy'
 import {
-  hasWorktreeMount, stopWorktreeMount, threadCreate, threadWatch, verifiedContract, watchEvents,
+  hasWorktreeMount, stopWorktreeMount, threadCreate, threadWatch, verifiedContract, watchEvents, worktreeAttach,
 } from '../cli/delta-cli'
-import { attachWorktree, awaitCheckoutReleased, mountCheckout } from '../sharing/checkout'
+import { awaitCheckoutReleased, checkoutReference, mountCheckout } from '../sharing/checkout'
 import { fileNameOf, samePath } from '../core/paths'
 import { deliverNote } from '../watch/rows'
 import {
@@ -92,11 +92,15 @@ export function stopReasonOf(e: { isAborted?: boolean; reason?: string }): 'end_
     : e.reason === 'error' ? 'error' : undefined
 }
 
-/** Run `step` in order with the child's other steps; a failure is reported and never fails a hook. */
-export function childStep(host: Host, child: ChildRuntime, step: () => Promise<void>): Promise<void> {
+function queueChildStep<T>(child: ChildRuntime, step: () => Promise<T>): Promise<T> {
   const running = child.queue.then(step, step)
   child.queue = running.catch(() => {})
-  return running.catch((error) => reportChild(host, child, error))
+  return running
+}
+
+/** Run `step` in order with the child's other steps; a failure is reported and never fails a hook. */
+export function childStep(host: Host, child: ChildRuntime, step: () => Promise<void>): Promise<void> {
+  return queueChildStep(child, step).catch((error) => reportChild(host, child, error))
 }
 
 /**
@@ -146,6 +150,14 @@ export async function saveChild(host: Host, binding: ChildBinding) {
   const folder = await sessionFolder(host, binding.session)
   if (!folder) throw new Error('Cannot locate Claude configuration; set CLAUDE_CONFIG_DIR.')
   await saveState(host, childPath(folder, binding.agentId), binding)
+}
+
+function updateChildBinding(host: Host, child: ChildRuntime, changes: Partial<ChildBinding>): Promise<ChildBinding> {
+  return queueChildStep(child, async () => {
+    const updated = { ...await loadChild(host, child), ...changes }
+    await saveChild(host, updated)
+    return updated
+  })
 }
 
 export function stageChildRecord(host: Host, binding: ChildBinding, body: RecordBody): Promise<ChildBinding> {
@@ -469,10 +481,7 @@ async function deliverChildOnce(host: Host, child: ChildRuntime) {
     if (!parent) return
     const created = await createChildThread(host, child.agentId, parent, binding.name,
       binding.sharesParentCheckout ? 'shared' : undefined)
-    await childStep(host, child, async () => {
-      await saveChild(host, { ...await loadChild(host, child), thread: created.thread_id, reference: created.reference })
-    })
-    binding = await loadChild(host, child)
+    binding = await updateChildBinding(host, child, { thread: created.thread_id, reference: created.reference })
   }
   // The thread exists from here on: it was recorded already, or the creation above saved it.
   const { thread, reference } = binding
@@ -483,11 +492,15 @@ async function deliverChildOnce(host: Host, child: ChildRuntime) {
     return
   }
   if (binding.checkout && !binding.checkoutReference) {
-    const attachedReference = await attachWorktree(host, binding.checkout, thread)
-    await childStep(host, child, async () => {
-      await saveChild(host, { ...await loadChild(host, child), checkoutReference: attachedReference })
+    let worktree = binding.pendingCheckoutReference
+    if (!worktree) {
+      worktree = await checkoutReference(host, binding.checkout)
+      await updateChildBinding(host, child, { pendingCheckoutReference: worktree })
+    }
+    const attached = await worktreeAttach(host, worktree, thread)
+    binding = await updateChildBinding(host, child, {
+      checkoutReference: attached.reference, pendingCheckoutReference: undefined,
     })
-    binding = await loadChild(host, child)
   }
   if (binding.checkout && binding.checkoutReference) {
     await mountCheckout(host, { session: child.session, checkout: binding.checkout, checkoutReference: binding.checkoutReference })
