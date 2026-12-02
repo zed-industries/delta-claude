@@ -723,8 +723,10 @@ export function fakeThreads(hostOn: On, options: {
     /** A transcript read that has read the file waits for this before it prints anything. */
     holdTranscriptRead: undefined as Promise<void> | undefined,
     failWrite: false,
-    /** `git rev-parse` fails, as outside a checkout. */
+    /** Git fails inside the checkout, as when it refuses a repository it doesn't trust. */
     failGit: false,
+    /** Directories Git reports as outside every checkout, while Git works everywhere else. */
+    outsideGit: new Set<string>(),
     /** What `git remote` lists for the checkout. */
     gitRemotes: ['origin'] as string[],
     /** The organizations `delta --json org list` reports. */
@@ -1231,7 +1233,7 @@ export function fakeThreads(hostOn: On, options: {
       // Sign-in asks before opening the browser; unless a test answers, the person agrees.
       if (question?.question?.startsWith('Delta needs you to sign in'))
         return { result: { answers: { [question.question]: 'Sign in' } } } as never
-      if (question?.question?.startsWith('Who should see this session?'))
+      if (question?.question?.includes('Who should see this session?'))
         return { result: { answers: { [question.question]: question.options[0].label } } } as never
       return { deny: 'the person dismissed the question' } as never
     }
@@ -1506,7 +1508,9 @@ export function fakeThreads(hostOn: On, options: {
     if (argv[0] === '/selected/delta' && argv[1] === 'org')
       return { value: fake.organizationResult }
     if (argv[0] === 'git') {
-      if (fake.failGit) return output('', 128, 'not a git repository')
+      if (fake.failGit) return output('', 128, "fatal: detected dubious ownership in repository at '/repo'\n")
+      if (fake.outsideGit.has(String((e as any).init?.cwd ?? '')))
+        return output('', 128, 'fatal: not a git repository (or any of the parent directories): .git\n')
       if (argv[1] === 'remote') return output(fake.gitRemotes.map((name) => `${name}\n`).join(''))
       if (argv.includes('--git-common-dir')) return output(`${fake.gitCommonDir}\n`)
       // Claude names the branch of a worktree it makes for a subagent after the agent.
@@ -1622,6 +1626,8 @@ export function fakeThreads(hostOn: On, options: {
       const reference = String(parsed.positionals[2])
       if (!matchesCommand(argv, ['worktree', 'detach', reference], { '--thread': thread }))
         fake.violations.push(`unexpected worktree detach: ${argv.join(' ')}`)
+      const fault = fake.commandFault?.operation === 'worktree detach' ? fake.commandFault : undefined
+      if (fault) return output(JSON.stringify(cliFixture('error', faultEnvelope(fault))), fault.exitCode ?? 2)
       if (fake.server.mount?.thread === thread && fake.server.mount.reference.split('#')[0] === reference.split('#')[0]) {
         if (fake.activeCheckouts.has(fake.server.mount.directory))
           fake.violations.push(`detached ${fake.server.mount.directory} while it was still mounted`)

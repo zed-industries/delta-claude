@@ -32,6 +32,10 @@ export type AudienceChoices = {
    * keep its audience through `/delta share`; changing it to private uses `/delta unshare`.
    */
   synced: boolean
+  /** The session shares from outside a Git checkout, so only the checkouts added to it sync code. */
+  neutral?: boolean
+  /** A checkout the person explicitly asked to attach after sharing. */
+  attach?: string
 }
 
 /** The tag above the question; Claude Code allows at most 12 characters. */
@@ -48,9 +52,17 @@ const CANCEL = 'Cancel'
 export async function chooseShareAudience(interaction: Interaction, choices: AudienceChoices): Promise<AudienceAnswer> {
   const team = choices.team === undefined ? undefined : `Share with ${choices.team}`
   const options = [...team ? [team] : [], choices.synced ? KEEP : JUST_ME]
+  const scope = choices.neutral
+    ? choices.attach
+      ? `Delta will sync this conversation and the Git checkout at ${choices.attach}, including uncommitted changes.`
+      : 'This session is outside a Git repository, so Delta will sync only the conversation.\n\n' +
+        'You can add a Git checkout with /delta-attach <path>.'
+    : choices.attach
+      ? `Delta will sync this conversation, the current Git checkout, and the checkout at ${choices.attach}, including uncommitted changes in both checkouts.`
+      : 'Delta will sync this conversation and the current Git checkout, including uncommitted changes.'
   const answer = await interaction.ask(
-    "Who should see this session? Delta syncs its conversation and a copy of this checkout's code, " +
-    `including uncommitted changes, to DeltaDB. To invite people by email instead, select ${TYPE_SOMETHING} ` +
+    `${scope}\n\nWho should see this session? ` +
+    `To invite people by email instead, select ${TYPE_SOMETHING} ` +
     'and enter their addresses, separated by commas.',
     { options: options.length < 2 ? [...options, CANCEL] : options, header: HEADER })
   // Desktop's Skip button answers with this sentinel rather than dismissing the question.

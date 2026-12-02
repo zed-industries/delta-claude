@@ -540,14 +540,16 @@ export class CheckoutUnavailableError extends Error {
  */
 export function validateThreadCheckout(
   state: ThreadState,
-  binding: { checkout?: string; checkoutReference?: string; autoUpload?: unknown },
-): { directory: string; reference: string } {
+  binding: { checkout?: string; checkoutReference?: string; autoUpload?: unknown; neutralDirectory?: string },
+): { directory: string; reference: string } | undefined {
   if (state.access.state !== 'granted' && !(binding.autoUpload && state.access.state === 'local_only'))
     throw new Error('The thread has no authenticated shared access; run /delta-share to explicitly publish it')
   if (state.worktrees.status === 'unavailable')
     throw inspectionFailure(state.worktrees.error)
 
   const { checkout: directory, checkoutReference: reference } = binding
+  // A session shared from outside a checkout has none of its own; the checkouts added to it don't stop it.
+  if (directory === undefined && binding.neutralDirectory !== undefined) return undefined
   // A session this plugin created itself never publishes with /delta-share; its next prompt asks Delta again.
   const unavailable = (problem: (folder: string) => string, action: string, syncStopped = false) => {
     const advice = binding.autoUpload ? 'Delta checks again on your next prompt' : action

@@ -315,6 +315,14 @@ export function register(on: On) {
     await logHookFailure($, '/delta-unshare', next.error)
     return { text: 'Delta could not make this thread private. Retry /delta-unshare.' }
   })
+  on('command.run', { command: 'delta-attach' }, async ($, e) => {
+    const host = hostOf($)
+    return runDeltaCommand(host, `attach ${e.args.trim()}`.trim(), 'dedicated_command')
+  }).catch(async ($, e, next) => { await logHookFailure($, '/delta-attach', next.error); return next(e) })
+  on('command.run', { command: 'delta-detach' }, async ($, e) => {
+    const host = hostOf($)
+    return runDeltaCommand(host, `detach ${e.args.trim()}`.trim(), 'dedicated_command')
+  }).catch(async ($, e, next) => { await logHookFailure($, '/delta-detach', next.error); return next(e) })
   // Typed without its argument, a command asks for it instead of failing.
   on('command.run', { command: 'delta-join' }, async ($, e) => {
     const host = hostOf($)

@@ -123,6 +123,17 @@ describe('thread watch', () => {
     expect(binding).toEqual({ checkout: '/repo', checkoutReference: 'history#t=0' })
   })
 
+  test('a session shared outside Git needs only access, and a thread with no worktrees has it', () => {
+    const empty = { status: 'available' as const, items: [] }
+    const unavailable = { status: 'unavailable' as const,
+      error: { code: 'inspection_failed', message: 'Attachment storage cannot be read' } }
+    const binding = { neutralDirectory: '/projects' }
+    expect(validateThreadCheckout({ ...status(), worktrees: empty }, binding)).toBeUndefined()
+    expect(() => validateThreadCheckout({ ...status(), worktrees: unavailable }, binding)).toThrow(unavailable.error.code)
+    expect(() => validateThreadCheckout({ ...status(), url: null, access: { state: 'local_only', is_owner: null } }, binding))
+      .toThrow('/delta-share')
+  })
+
   test('checkout selection uses reference and directory independently of inventory order', () => {
     const worktrees: Extract<ThreadStatus['worktrees'], { status: 'available' }>['items'] = [
       { reference: 'other#t=0', checkouts: [{ directory: '/repo', state: 'attached' }] },

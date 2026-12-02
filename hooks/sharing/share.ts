@@ -14,13 +14,15 @@ import {
   threadStatus,
 } from '../cli/delta-cli'
 import { worktreeHistory } from '../cli/command-outcomes'
-import { attachWorktree, managedCheckoutRefusal, mountCheckout, restoreAdditionalCheckouts } from './checkout'
+import {
+  attachmentText, attachWorktree, managedCheckoutRefusal, mountCheckout, recordDirectory, restoreAdditionalCheckouts,
+} from './checkout'
 import {
   finishSubthread, managedCheckoutOf, shareInManagedCheckout, stopUnfinishedSubthread, withoutUnsentRecords,
 } from './managed-checkout'
 import { followTranscript } from '../setup/activation'
 import { activeBackgroundAgents } from './lifecycle'
-import { authenticationHost, claudeInteraction } from '../setup/interaction'
+import { authenticationHost, claudeInteraction, setupEnv } from '../setup/interaction'
 import {
   currentOrganizationId, isPersonalOrganizationId, loadOrganizationDirectory, organizationName, savedOrganization,
 } from '../setup/organizations'
@@ -33,7 +35,10 @@ import {
 import type { Host } from '../core/host'
 import { expectedTranscript } from '../core/transcript'
 import { lastRowId } from './transcript-rows'
-import { InteractionDismissedError, InteractionUnavailableError, invitationSummary, remoteRefusal } from '../setup/setup'
+import {
+  chooseTeam, InteractionDismissedError, InteractionUnavailableError, invitationSummary, isPersonalOrganization,
+  type Organization, remoteRefusal, TYPE_SOMETHING,
+} from '../setup/setup'
 import { type AudienceAnswer, chooseShareAudience, type ShareAudience } from './share-audience'
 import { snapshotMessages } from '../recording/snapshot'
 import { children, deliverChild, forgetSubagents, recordsChildren } from '../subagents/subagents'
@@ -47,6 +52,7 @@ import { startConversation, stopConversation, stopWatching } from '../watch/watc
  */
 export type ShareRequest = {
   session: string; cwd: string; cancelled?: boolean; form?: CommandForm; audience?: ShareAudience
+  attach?: string
 }
 /**
  * What a share's snapshot holds back: while `gate` is raised, new rows wait for the snapshot to be
@@ -80,6 +86,30 @@ export async function checkoutRoot(host: Host): Promise<string> {
   if (result.exitCode !== 0 || result.isStdoutTruncated)
     throw new Error('current directory is not inside a Git checkout; open a checkout first')
   return result.stdout.trim()
+}
+
+/**
+ * Where a share records from: the Git checkout Claude works in, or for a session outside every
+ * checkout, that directory, which has no checkout of its own (`neutral`). A session already attached to
+ * a checkout keeps sharing from one, so it is refused outside it as before.
+ */
+type SharePlace = { root: string; neutral: boolean }
+
+async function sharePlace(host: Host, binding: Binding): Promise<SharePlace> {
+  if (binding.neutralDirectory) return { root: binding.neutralDirectory, neutral: true }
+  const cwd = await host.session.cwd()
+  // Untranslated, so Git's answer that no checkout holds the directory can be told from its other failures.
+  const result = await host.process.run(['git', 'rev-parse', '--show-toplevel'], { cwd, env: { LC_ALL: 'C' } })
+  if (result.exitCode === 0 && !result.isStdoutTruncated) return { root: result.stdout.trim(), neutral: false }
+  // Only that answer shares the directory alone: Git missing, or refusing a checkout it found, would otherwise
+  // sync a repository's session without its code, and keep it that way after Git works again.
+  const outside = result.exitCode !== 0 && /not a git repository/i.test(result.stderr)
+  if (outside && binding.checkout) throw new Error('current directory is not inside a Git checkout; open a checkout first')
+  if (!outside) {
+    const reason = result.stderr.trim().split('\n')[0]?.replace(/^fatal:\s*/, '').replace(/[.\s]+$/, '')
+    throw new Error(`Git could not find this directory's Git checkout${reason ? ` (${reason})` : ''}`)
+  }
+  return { root: cwd, neutral: true }
 }
 
 async function assertShareSession(host: Host, request: ShareRequest) {
@@ -229,8 +259,9 @@ async function prepareShare(host: Host, request: ShareRequest, emails?: string[]
   binding = await serial(() => load(host, session))
   if (runtime.captureFailure || binding.captureFailure)
     throw new Error(`a stored Claude row could not be saved locally (${runtime.captureFailure ?? binding.captureFailure}); sharing is paused to avoid an incomplete transcript`)
+  const place = await sharePlace(host, binding)
   // A repository Delta can't identify fails at the attach, after everything else; say so before asking.
-  const unidentified = remoteRefusal(await gitRemotes(host, await checkoutRoot(host)), '/delta-share')
+  const unidentified = !place.neutral && remoteRefusal(await gitRemotes(host, place.root), '/delta-share')
   if (unidentified) throw new ShareRefusalError(unidentified)
   // Refuse a CLI this plugin cannot record against before its snapshot fills the local outbox.
   await resolveCli(host, (text) => setProgress(host, text, 'active'))
@@ -240,8 +271,8 @@ async function prepareShare(host: Host, request: ShareRequest, emails?: string[]
   // A checkout Delta manages for a thread belongs to it, so the session continues as its subthread.
   // A paused session keeps the thread it was recording to; one paused before it had a thread sent
   // nothing, and starts its subthread with the whole conversation.
-  if (!binding.thread) {
-    const root = await checkoutRoot(host)
+  if (!binding.thread && !place.neutral) {
+    const root = place.root
     const managed = await managedCheckoutOf(host, root)
     await assertShareSession(host, request)
     if (managed) return { run: () => shareInManagedCheckout(host, session, managed, {
@@ -253,14 +284,50 @@ async function prepareShare(host: Host, request: ShareRequest, emails?: string[]
       },
     }) }
   }
+  // Outside a checkout no repository's settings name a team, so the person picks one when there's a choice.
+  let organization: string | undefined
+  if (place.neutral && !binding.thread && emails && !emails.length) {
+    const team = await chooseNeutralTeam(host)
+    if ('reason' in team) return team.reason ? { text: team.reason } : {}
+    organization = team.organization
+  }
   // Asked before anything is staged, so declining leaves the session exactly as it was.
   const audience = emails
-    ? await chooseAudience(host, session, emails) : request.audience ?? { kind: 'organization' }
+    ? await chooseAudience(host, request, emails, place, organization) : request.audience ?? { kind: 'organization' }
   if (audience.kind === 'none') return audience.reason ? { text: audience.reason } : {}
-  return { run: () => share(host, request, binding, audience) }
+  return { run: () => share(host, request, binding, place, audience, organization) }
 }
 
-async function share(host: Host, request: ShareRequest, binding: Binding, audience: ShareAudience): Promise<ShareOutcome> {
+/**
+ * The team a session shared from outside a checkout syncs to. An account with several teams is asked,
+ * as `/delta setup` asks for a repository; otherwise, or when the teams can't be listed, the team is
+ * left to Delta's selected one, as in a repository without settings. `reason` when nothing is shared.
+ */
+async function chooseNeutralTeam(host: Host): Promise<{ organization?: string } | { reason: string }> {
+  const env = setupEnv(host)
+  let organizations: Organization[]
+  try { organizations = await env.organizations() }
+  catch { return {} }
+  const login = await env.login().catch(() => undefined)
+  if (organizations.filter((org) => !isPersonalOrganization(org, login)).length < 2) return {}
+  try {
+    const team = await chooseTeam(env, claudeInteraction(host), organizations, login,
+      'Which team should this session sync to? Only you see it until you share it. ' +
+      `To create a new team, select ${TYPE_SOMETHING} and enter its name.`)
+    if ('status' in team) return { reason: team.status === 'cancelled' ? '' : team.text }
+    return { organization: team.id }
+  } catch (error) {
+    if (error instanceof InteractionDismissedError) return { reason: '' }
+    if (error instanceof InteractionUnavailableError)
+      return { reason: "This Claude build cannot show /delta-share's question. Update Claude Code, or type the email addresses to invite after /delta-share." }
+    throw error
+  }
+}
+
+async function share(
+  host: Host, request: ShareRequest, binding: Binding, approved: SharePlace, audience: ShareAudience,
+  chosenOrganization?: string,
+): Promise<ShareOutcome> {
   const { session } = request
   const check = () => assertShareSession(host, request)
   const runtime = stateFor(session)
@@ -272,9 +339,13 @@ async function share(host: Host, request: ShareRequest, binding: Binding, audien
     await host.ui.log(text, { to: 'transcript' })
   })
   await check()
-  // Every recorded path is shown relative to the checkout this share attaches.
-  const root = await checkoutRoot(host)
+  // Every recorded path is shown relative to the checkout this share attaches, or the directory it shares from.
+  const { root, neutral } = await sharePlace(host, binding)
   await assertShareSession(host, request)
+  // The person was asked about what `approved` shares: a checkout that appeared or went away since would
+  // share code they agreed to keep out, or leave out code they agreed to share.
+  if (neutral !== approved.neutral || !samePath(root, approved.root))
+    throw new ShareRefusalError('the Git checkout holding this directory changed while you were choosing; retry /delta-share')
   // Refused before the snapshot, so a refusal leaves no thread or staged records behind.
   const joined = await joinedBindingAt(host, root)
   if (joined) throw new ShareRefusalError(joinedCheckoutRefusal(root, joined))
@@ -296,8 +367,8 @@ async function share(host: Host, request: ShareRequest, binding: Binding, audien
     // The repository's saved team decides where its sessions go, rather than the organization selected
     // in Delta: creating the thread under it makes the later `thread share` or invitation publish there too.
     // Asking who should see the session read the organization list, so the selected one is known.
-    const organization = (binding.thread ? threadOrganization(binding) : undefined) ?? await savedOrganization(host, root) ??
-      (privateUpload ? currentOrganizationId : undefined)
+    const organization = (binding.thread ? threadOrganization(binding) : undefined) ?? chosenOrganization ??
+      (neutral ? undefined : await savedOrganization(host, root)) ?? (privateUpload ? currentOrganizationId : undefined)
     if (privateUpload && !organization)
       throw new Error('Delta has no team to sync this session to; check /delta-org list')
     // Creation is idempotent: for a thread that already exists, it only records the private upload.
@@ -332,25 +403,30 @@ async function share(host: Host, request: ShareRequest, binding: Binding, audien
   // Only now that the watcher is stopped is its pause true; the restarted watch lifts it once live.
   // A session that records offline does not wait for the watcher and takes no such pause.
   if (!recordsOffline(session, binding)) pauseCheckout(runtime, 'watcher')
-  setProgress(host, 'Attaching the checkout…', 'active', [3, 5])
-  let reference: string
-  try { reference = await attachWorktree(host, root, thread, binding.checkoutReference, check, session) }
-  catch (error) { throw managedCheckoutRefusal(error, root) }
-  await serial(async () => {
-    const current = await load(host, session)
-    if ((current.checkout && !samePath(current.checkout, root)) ||
-        (current.checkoutReference !== undefined && worktreeHistory(current.checkoutReference) !== worktreeHistory(reference)))
-      throw new Error('Delta returned a different checkout reference or directory; the existing binding was preserved')
-    await save(host, { ...current, checkout: root, checkoutReference: reference, pendingWorktree: undefined })
-  })
-  try { await mountCheckout(host, { session, checkout: root, checkoutReference: reference }, check) }
-  catch (error) { throw managedCheckoutRefusal(error, root) }
+  if (neutral) {
+    // Nothing to attach: the conversation syncs alone, and `/delta-attach` attaches checkouts to it.
+    await serial(async () => save(host, { ...await load(host, session), neutralDirectory: root }))
+  } else {
+    setProgress(host, 'Attaching the checkout…', 'active', [3, 5])
+    let reference: string
+    try { reference = await attachWorktree(host, root, thread, binding.checkoutReference, check, session) }
+    catch (error) { throw managedCheckoutRefusal(error, root) }
+    await serial(async () => {
+      const current = await load(host, session)
+      if ((current.checkout && !samePath(current.checkout, root)) ||
+          (current.checkoutReference !== undefined && worktreeHistory(current.checkoutReference) !== worktreeHistory(reference)))
+        throw new Error('Delta returned a different checkout reference or directory; the existing binding was preserved')
+      await save(host, { ...current, checkout: root, checkoutReference: reference, pendingWorktree: undefined })
+    })
+    try { await mountCheckout(host, { session, checkout: root, checkoutReference: reference }, check) }
+    catch (error) { throw managedCheckoutRefusal(error, root) }
+  }
   // Only a share that got this far syncs a paused session again. One that fails before leaves it paused,
   // and so stops the mount it just started rather than syncing a paused session.
   if (stoppedAt) {
     try { await resumeAfterOff(host, request, root, stoppedAt) }
     catch (error) {
-      await stopWorktreeMount(session, root).catch(() => {})
+      if (!neutral) await stopWorktreeMount(session, root).catch(() => {})
       throw error
     }
   }
@@ -700,6 +776,11 @@ async function runShare(host: Host, request: ShareRequest, prepare: () => Promis
     else clearProgress(host)
     if (outcome.notice) await host.ui.log(outcome.notice, { to: 'transcript' })
     if (outcome.url) await host.ui.log(`Delta share link: ${outcome.url}`, { to: 'debug' })
+    if (outcome.band && request.attach && requests.share === request && !request.cancelled) {
+      const attached = await recordDirectory(host, session, request.attach, request)
+      if (requests.share === request && !request.cancelled)
+        await host.ui.log(attachmentText(attached, request.attach), { to: 'transcript' })
+    }
   } catch (error) {
     if (request.cancelled || requests.share !== request) return
     const text = error instanceof AccessRequiredError ? error.message
@@ -715,17 +796,22 @@ async function runShare(host: Host, request: ShareRequest, prepare: () => Promis
  * Decide who a `/delta share` makes the session visible to: the addresses typed after the command, or
  * the person's answer to the question; `none` carries the command's answer when nothing is shared.
  */
-async function chooseAudience(host: Host, session: string, typed: string[]): Promise<AudienceAnswer> {
+async function chooseAudience(
+  host: Host, request: ShareRequest, typed: string[], place: SharePlace, chosenOrganization: string | undefined,
+): Promise<AudienceAnswer> {
   if (typed.length) return { kind: 'invite', emails: typed }
-  const binding = stateFor(session).binding
+  const binding = stateFor(request.session).binding
   await loadOrganizationDirectory(host)
-  const organization = (binding ? threadOrganization(binding) : undefined) ??
-    await savedOrganization(host, await checkoutRoot(host)) ?? currentOrganizationId
+  const organization = (binding ? threadOrganization(binding) : undefined) ?? chosenOrganization ??
+    (place.neutral ? undefined : await savedOrganization(host, place.root)) ?? currentOrganizationId
   // A personal organization has nobody to share with, and a thread already shared with its organization stays shared.
   const team = isPersonalOrganizationId(organization ?? '') || binding?.visibility === 'organization' ? undefined
     : organizationName(organization) ?? 'your team'
   try {
-    return await chooseShareAudience(claudeInteraction(host), { team, synced: sessionSyncs(binding) })
+    return await chooseShareAudience(claudeInteraction(host), {
+      team, synced: sessionSyncs(binding), neutral: place.neutral,
+      attach: request.attach && (place.neutral || !samePath(place.root, request.attach)) ? request.attach : undefined,
+    })
   } catch (error) {
     if (error instanceof InteractionDismissedError) return { kind: 'none', reason: '' }
     if (error instanceof InteractionUnavailableError)

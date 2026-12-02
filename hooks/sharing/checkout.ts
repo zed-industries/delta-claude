@@ -3,14 +3,14 @@
  * the session's thread, and the `worktree mount` that keeps it synchronized while the session runs,
  * restored when the session resumes, and moved to a worktree Claude makes with EnterWorktree and back.
  */
-import { finishProgress, setProgress } from '../band/band'
+import { finishProgress, setProgress, threadOrganization } from '../band/band'
 import {
   checkoutSyncing, hasWorktreeMount, requireContract, stopWorktreeMount, threadStatus, worktreeAttach, worktreeCreate,
   worktreeDetach, worktreeList, worktreeMount,
 } from '../cli/delta-cli'
 import { classifyCommandFailure, DeltaCommandError } from '../cli/thread-commands'
 import { isJsonObject } from '../core/json'
-import { isAbsolutePath, samePath } from '../core/paths'
+import { isAbsolutePath, isWithin, pathKey, samePath } from '../core/paths'
 import {
   activation, type Binding, type HookEvent, load, pauseCheckout, pauseSessionHint, producerOf, recoveryCommand,
   report, requests, resumeCheckout, save, serial, sessions, stateFor, stillActive,
@@ -19,6 +19,7 @@ import type { Host } from '../core/host'
 import { errorText } from '../core/text'
 import { drain, recordsOffline } from '../recording/delivery'
 import { autoActivating, finishRestoredActivation } from '../setup/activation'
+import { organizationName, savedOrganization } from '../setup/organizations'
 import { startParticipation } from './join'
 
 /**
@@ -100,20 +101,64 @@ export function desktopGrantChanges(layers: readonly unknown[], previous?: reado
   return { granted, added }
 }
 
+/**
+ * What adding a directory to a session's recording did: nothing while the session isn't recording,
+ * nothing more for a checkout the thread already syncs here, attached its checkout, or why it couldn't.
+ */
+export type DirectoryOutcome =
+  | { kind: 'not recording' } | { kind: 'present'; directory: string } | { kind: 'added'; directory: string }
+  | { kind: 'failed'; reason: string }
+
 /** Add a directory Claude accepted without changing its permissions or the primary checkout. */
 export async function addDirectory(host: Host, session: string, added: string) {
-  const runtime = sessions.get(session)
-  if (!runtime || activation.session !== session) return
   const active = stillActive(session)
-  const task = (runtime.addingDirectories ?? Promise.resolve()).then(async () => {
+  const outcome = await recordDirectory(host, session, added)
+  if (!active()) return
+  if (outcome.kind === 'added')
+    await host.ui.log(checkoutAddedText(outcome.directory), { to: 'transcript' })
+  if (outcome.kind === 'failed') {
+    try { await host.ui.log(directoryFailureText(added, outcome.reason), { to: 'transcript' }) }
+    catch { /* a closed surface may refuse the notice; later adds still need to run */ }
+  }
+}
+
+/** Confirm an explicit add or a checkout added through Claude's `/add-dir`. */
+export function checkoutAddedText(directory: string): string {
+  return `Added ${directory} to this Delta thread.`
+}
+
+/** What an explicit attachment reports, after the share if one was needed. */
+export function attachmentText(outcome: DirectoryOutcome, directory: string): string {
+  switch (outcome.kind) {
+    case 'not recording': return `Delta couldn't attach ${directory} because this session isn't syncing.`
+    case 'present': return `Delta already syncs ${outcome.directory} in this session's thread.`
+    case 'added': return checkoutAddedText(outcome.directory)
+    case 'failed': return `Delta could not record files in ${directory}: ${outcome.reason}.`
+  }
+}
+
+/**
+ * Attach the Git checkout `added` lies in to the session's recording and keep it synchronized, after
+ * any directory being added before it. A checkout whose Delta settings name another team than the
+ * thread's is refused, so one team's code never syncs into another's thread.
+ */
+export async function recordDirectory(
+  host: Host, session: string, added: string, sharing?: NonNullable<typeof requests.share>,
+): Promise<DirectoryOutcome> {
+  const runtime = sessions.get(session)
+  if (!runtime || activation.session !== session) return { kind: 'not recording' }
+  const active = stillActive(session)
+  return inDirectoryOrder(runtime, async (): Promise<DirectoryOutcome> => {
     await autoActivating.get(session)
     const binding = runtime.binding
     if (!active() || !binding?.snapshot || !binding.thread || binding.stopped || binding.continuedIn ||
-        binding.joinTransition || requests.join || requests.share) return
+        binding.joinTransition || requests.join || requests.share !== sharing || sharing?.cancelled)
+      return { kind: 'not recording' }
     const thread = binding.thread
     const check = async () => {
       if (!active() || await host.session.id() !== session || !active() ||
-          runtime.binding?.thread !== thread || !runtime.binding.snapshot || requests.join || requests.share)
+          runtime.binding?.thread !== thread || !runtime.binding.snapshot || requests.join ||
+          requests.share !== sharing || sharing?.cancelled)
         throw new Error('The Delta recording changed while the directory was being added')
     }
     const result = await host.process.run(['git', 'rev-parse', '--show-toplevel'], { cwd: added })
@@ -122,12 +167,16 @@ export async function addDirectory(host: Host, session: string, added: string) {
       throw new Error('It is not inside a Git checkout')
     await check()
     if ((binding.checkout && samePath(binding.checkout, directory)) ||
-        binding.mounts?.some((tree) => samePath(tree.directory, directory))) return
+        binding.mounts?.some((tree) => samePath(tree.directory, directory))) return { kind: 'present', directory }
+    const team = await savedOrganization(host, directory)
+    const threadTeam = threadOrganization(binding)
+    if (team && threadTeam && team !== threadTeam)
+      throw new Error(`Its Delta settings sync it to ${organizationName(team) ?? team}, not to this thread's team, ${organizationName(threadTeam) ?? threadTeam}`)
     const existing = binding.additionalCheckouts?.find((tree) => samePath(tree.directory, directory))
     const worktrees = existing && (await threadStatus(host, thread, producerOf(binding))).worktrees
     const attached = worktrees?.status === 'available' &&
       worktrees.items.some((tree) => tree.reference === existing?.reference)
-    if (attached && hasWorktreeMount(session, directory)) return
+    if (attached && hasWorktreeMount(session, directory)) return { kind: 'present', directory }
     const reference = existing?.reference ?? await checkoutReference(host, directory, check)
     // Import before attaching so a failed mount doesn't advertise an empty worktree.
     await worktreeMount(host, { session, reference, directory, check })
@@ -146,31 +195,133 @@ export async function addDirectory(host: Host, session: string, added: string) {
       await stopWorktreeMount(session, directory).catch(() => {})
       throw error
     }
-    if (active()) await host.ui.log(`Delta is recording files in ${directory}.`, { to: 'transcript' })
-  }).catch(async (error) => {
-    // A closed surface may refuse the notice; later adds still need to run.
-    if (active()) await directoryFailure(host, added, error).catch(() => {})
-  })
-  runtime.addingDirectories = task
-  try { await task }
-  finally { if (runtime.addingDirectories === task) runtime.addingDirectories = undefined }
+    return { kind: 'added', directory }
+  }).catch((error): DirectoryOutcome => ({ kind: 'failed', reason: directoryFailureReason(added, error) }))
+}
+
+/**
+ * What removing a directory from a session's recording did: nothing while the session isn't recording,
+ * nothing for a directory no added checkout holds, refused the session's own or its joined thread's
+ * checkout, detached an added checkout, or why it couldn't.
+ */
+export type RemovedDirectory =
+  | { kind: 'not recording' } | { kind: 'absent' } | { kind: 'own'; directory: string }
+  | { kind: 'removed'; directory: string } | { kind: 'failed'; reason: string }
+  | { kind: 'ambiguous' | 'list'; directories: string[] }
+
+/**
+ * Stop syncing the added checkout `path` lies in, for `/delta-detach`: end its mount once Delta has taken
+ * in its changes, detach it from the thread, and forget it so a resume doesn't mount it again. Its files
+ * stay as they are. Runs after any directory being added, so it never races that checkout's attach.
+ */
+export async function removeDirectory(
+  host: Host, session: string, target?: { path: string } | { name: string },
+): Promise<RemovedDirectory> {
+  const runtime = sessions.get(session)
+  if (!runtime || activation.session !== session) return { kind: 'not recording' }
+  const active = stillActive(session)
+  return inDirectoryOrder(runtime, async (): Promise<RemovedDirectory> => {
+    const binding = runtime.binding
+    if (!active() || !binding?.snapshot || !binding.thread || binding.stopped || binding.continuedIn ||
+        binding.joinTransition || requests.join || requests.share) return { kind: 'not recording' }
+    const thread = binding.thread
+    const protectedCheckouts = [...binding.checkout ? [{ directory: binding.checkout }] : [], ...binding.mounts ?? []]
+    const additional = binding.additionalCheckouts ?? []
+    if (!target) return { kind: 'list', directories: additional.map((tree) => tree.directory) }
+    let path: string
+    if ('path' in target) path = target.path
+    else {
+      const matches: string[] = []
+      for (const { directory } of [...protectedCheckouts, ...additional]) {
+        if (pathKey(directory).replace(/\/+$/, '').split('/').at(-1) === target.name &&
+            !matches.some((match) => samePath(match, directory))) matches.push(directory)
+      }
+      if (!matches.length) return { kind: 'absent' }
+      if (matches.length > 1) return { kind: 'ambiguous', directories: matches }
+      path = matches[0]!
+    }
+    // Matched by path rather than Git, so a checkout deleted from disk can still be removed. The innermost
+    // checkout holding `path` is the one meant, whether it was added or is the session's own.
+    const own = innermost(protectedCheckouts.filter((tree) => isWithin(path, tree.directory)))
+    const added = innermost(additional.filter((tree) => isWithin(path, tree.directory)))
+    if (own && !(added && isWithin(added.directory, own.directory) && !samePath(added.directory, own.directory)))
+      return { kind: 'own', directory: own.directory }
+    if (!added) return { kind: 'absent' }
+    try {
+      await releaseCheckout(host, session, added.directory)
+      if (!active()) throw new Error('The Delta recording changed while the directory was being removed')
+      await worktreeDetach(host, added.reference, thread)
+    } catch (error) {
+      // The checkout is still in the thread, so it syncs again rather than sitting there unsynced until a
+      // resume; another /delta-detach retries.
+      const check = async () => {
+        if (!active()) throw new Error('The Delta recording changed while the directory was being removed')
+      }
+      if (active()) {
+        await worktreeMount(host, { session, reference: added.reference, directory: added.directory, check })
+          .catch(() => { /* still saved, so a resume mounts it again */ })
+      }
+      throw error
+    }
+    await serial(async () => {
+      const current = await load(host, session)
+      await save(host, {
+        ...current,
+        additionalCheckouts: (current.additionalCheckouts ?? [])
+          .filter((tree) => !samePath(tree.directory, added.directory)),
+      })
+    })
+    return { kind: 'removed', directory: added.directory }
+  }).catch((error): RemovedDirectory => ({ kind: 'failed', reason: errorText(error).replace(/[.\s]+$/, '') }))
+}
+
+/**
+ * Run `work` after every add, remove and restore of the session's added checkouts queued before it, so
+ * none of them sees another halfway through.
+ */
+async function inDirectoryOrder<T>(runtime: { addingDirectories?: Promise<void> }, work: () => Promise<T>): Promise<T> {
+  const task = (runtime.addingDirectories ?? Promise.resolve()).then(work)
+  const queued = task.then(() => {}, () => {})
+  runtime.addingDirectories = queued
+  try { return await task }
+  finally { if (runtime.addingDirectories === queued) runtime.addingDirectories = undefined }
+}
+
+/** The checkout among `trees`, which all hold one path, that lies within all the others. */
+function innermost<T extends { directory: string }>(trees: readonly T[]): T | undefined {
+  return trees.reduce<T | undefined>((inner, tree) => !inner || isWithin(tree.directory, inner.directory) ? tree : inner, undefined)
+}
+
+function directoryFailureReason(directory: string, error: unknown): string {
+  return errorText(managedCheckoutRefusal(error, directory)).replace(/[.\s]+$/, '')
+}
+
+function directoryFailureText(directory: string, reason: string): string {
+  return `Delta could not record files in ${directory}: ${reason}. Claude can still use it.`
 }
 
 async function directoryFailure(host: Host, directory: string, error: unknown) {
-  const reason = errorText(managedCheckoutRefusal(error, directory)).replace(/[.\s]+$/, '')
-  await host.ui.log(`Delta could not record files in ${directory}: ${reason}. Claude can still use it.`, { to: 'transcript' })
+  await host.ui.log(directoryFailureText(directory, directoryFailureReason(directory, error)), { to: 'transcript' })
 }
 
 /** Restore only this session's existing user checkouts; joined sessions get Delta's own mounts. */
 export async function restoreAdditionalCheckouts(host: Host, binding: Binding, check: () => Promise<void>) {
   if (binding.joined) return
+  const { session } = binding
   for (const checkout of binding.additionalCheckouts ?? []) {
     await check()
-    try { await worktreeMount(host, { session: binding.session, ...checkout, check }) }
-    catch (error) {
+    // In order with /delta-attach and /delta-detach, and only while still saved, so a checkout removed
+    // meanwhile stays removed.
+    await inDirectoryOrder(stateFor(session), async () => {
       await check()
-      await directoryFailure(host, checkout.directory, error)
-    }
+      const saved = (await serial(() => load(host, session))).additionalCheckouts
+      if (!saved?.some((tree) => samePath(tree.directory, checkout.directory) && tree.reference === checkout.reference)) return
+      try { await worktreeMount(host, { session, ...checkout, check }) }
+      catch (error) {
+        await check()
+        await directoryFailure(host, checkout.directory, error)
+      }
+    })
   }
 }
 

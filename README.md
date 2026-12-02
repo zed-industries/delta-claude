@@ -139,8 +139,10 @@ its own opens a menu of these actions.
 
 | Command | Description |
 | --- | --- |
-| `/delta-share [<email>…]` | Sync the current session and its checkout, and choose who sees it |
+| `/delta-share [<path> or <email>…]` | Share the current session, optionally attaching a checkout or inviting people by email |
 | `/delta-unshare` | Make the current thread private while keeping sync and explicit invitations |
+| `/delta-attach <path>` | Add a Git checkout to this Delta thread |
+| `/delta-detach [<name-or-path>]` | Remove an added checkout without deleting local files, or list added checkouts |
 | `/delta-join <link>` | Join a shared thread in a fresh session, in the thread's checkout |
 | `/delta-setup` | Choose this repository's team and which sessions sync |
 | `/delta-update` | Update the installed Delta app and CLI |
@@ -161,6 +163,24 @@ the Git checkout and its local changes to the Delta thread. Anyone who can
 access the thread can see the added worktree. If Delta can't sync the checkout,
 it says so and Claude can still use the directory. Startup `--add-dir` is not
 recorded by Delta.
+
+A session started outside any Git checkout, such as a folder holding several
+repositories, can be shared too: `/delta-share` syncs its conversation without a
+checkout, and asks which team to use when you're in several. `/delta-attach <path>`
+adds the Git checkout at `<path>` to the thread of any syncing session, without
+changing which directories Claude can use. If the session isn't syncing yet,
+`/delta-attach <path>` starts the share dialog first. `/delta-share <path>` also
+shares first and attaches the checkout once sharing succeeds. Use `./` before
+a folder name containing `@` so `/delta-share` doesn't read it as an email
+address. Relative paths are resolved from Claude's working directory. Resuming
+the session mounts those checkouts again; a fork syncs only its conversation until you add
+checkouts to it. `/delta-detach <name-or-path>` stops syncing a checkout added with
+`/delta-attach` or `/add-dir` and removes it from the thread, leaving its files as
+they are. A bare folder name matches attached checkouts regardless of Claude's
+working directory. If the name matches more than one checkout, use a path such
+as `./repo` or `~/code/repo`. Run `/delta-detach` without arguments to list
+added checkouts. Delta refuses a checkout whose `.delta/settings.json` names a
+different team than the thread's, whether it's added with `/delta-attach` or `/add-dir`.
 
 ## Privacy
 

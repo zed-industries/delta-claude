@@ -373,7 +373,7 @@ async function consumeConversation(
             const checkout = validateThreadCheckout(status, current)
             await save(host, {
               ...current, ...statusFields(status),
-              checkout: checkout.directory, checkoutReference: checkout.reference,
+              ...checkout ? { checkout: checkout.directory, checkoutReference: checkout.reference } : {},
             }, ownsConnection)
           }
         })

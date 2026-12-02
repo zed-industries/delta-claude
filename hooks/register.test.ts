@@ -403,13 +403,13 @@ describe('plugin updates', () => {
     fake.pluginInstalled = true
     await $.session.start(sessionStart)
     await fake.advance(0)
-    fake.failGit = true
+    fake.gitRemotes = []
     await fake.share($)
     const ui = await $.ui.mount({ ...abovePrompt, plugin: 'delta', props: { ...abovePrompt.props, maxRows: 2 } })
     expect(await ui.find({ key: 'plugin-update-row' })).toBeUndefined()
-    expect(await ui.find({ type: 'Text', text: /Git checkout/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Git remote/ })).toBeDefined()
     await ui.redraw({ ...abovePrompt.props, maxRows: 3 })
-    expect(await ui.find({ type: 'Text', text: /Git checkout/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Git remote/ })).toBeDefined()
     expect(await ui.find({ key: 'plugin-update-row' })).toBeDefined()
   })
 
@@ -565,6 +565,247 @@ describe('sharing', () => {
     expect(fake.operations().slice(before)).not.toContain('share')
     expect(fake.server.shared).toBe(false)
     expect(fake.binding()).toMatchObject({ visibility: 'private' })
+    fake.expectClean()
+  })
+
+  test('a session outside Git shares its conversation alone, /delta-attach adds checkouts, and a resume mounts them again', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('initial')] })
+    fake.cwd = '/projects'
+    fake.outsideGit.add('/projects')
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
+    expect(fake.binding()).toMatchObject({ neutralDirectory: '/projects', snapshot: true })
+    expect((fake.binding() as any).checkout).toBeUndefined()
+    expect(fake.operations()).not.toContain('attach')
+    expect(fake.records()).toMatchObject([{ sequence: 1, update: { content: [{ text: 'initial' }] } }])
+    expect((await $.prompt.submit(prompt('still working'))).drop).toBeUndefined()
+
+    fake.checkoutRoot = '/projects/backend'
+    expect((await $.command.run(typedDelta('add backend'))).text).toContain('Usage: /delta share')
+    expect((await $.command.run(typedDelta('attach'))).text).toContain('Usage: /delta-attach <path>')
+    expect((await $.command.run({ ...typedDelta('backend'), command: 'delta-attach' })).text)
+      .toBe('Added /projects/backend to this Delta thread.')
+    expect((fake.binding() as any).additionalCheckouts).toEqual([{ directory: '/projects/backend', reference: expect.any(String) }])
+    expect(fake.activeCheckouts.has('/projects/backend')).toBe(true)
+    expect((await $.command.run(typedDelta('attach /projects/backend'))).text)
+      .toBe("Delta already syncs /projects/backend in this session's thread.")
+    expect(fake.operations().filter((operation) => operation === 'attach')).toHaveLength(1)
+
+    await $.session.end(sessionEnd(fake.session))
+    expect(fake.activeCheckouts.has('/projects/backend')).toBe(false)
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    await fake.settleUntil(() => fake.activeCheckouts.has('/projects/backend'))
+    expect((await $.prompt.submit(prompt('after resume'))).drop).toBeUndefined()
+    expect(fake.operations().filter((operation) => operation === 'attach')).toHaveLength(1)
+
+    expect((await $.command.run(typedDelta('remove backend'))).text).toContain('Usage: /delta share')
+    expect((await $.command.run(typedDelta('detach'))).text).toContain('Added checkouts:\n/projects/backend')
+    expect((await $.command.run(typedDelta('detach /elsewhere'))).text)
+      .toBe("/elsewhere isn't a checkout added to this session's Delta thread.")
+    // A removal that fails leaves the checkout in the thread and syncing, for another /delta-detach to retry.
+    fake.commandFault = { operation: 'worktree detach', message: 'detach unavailable' }
+    expect((await $.command.run(typedDelta('detach backend'))).text)
+      .toContain("Delta could not remove backend from this session's thread: ")
+    expect(fake.activeCheckouts.has('/projects/backend')).toBe(true)
+    expect((fake.binding() as any).additionalCheckouts).toHaveLength(1)
+    fake.commandFault = undefined
+    expect((await $.command.run({ ...typedDelta('backend/src'), command: 'delta-detach' })).text)
+      .toBe('Removed /projects/backend from this Delta thread. Local files are unchanged.')
+    expect(fake.activeCheckouts.has('/projects/backend')).toBe(false)
+    expect(fake.operations()).toContain('detach')
+    expect((fake.binding() as any).additionalCheckouts).toEqual([])
+    await $.session.end(sessionEnd(fake.session))
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    await fake.settle()
+    expect(fake.activeCheckouts.has('/projects/backend')).toBe(false)
+    expect((await $.prompt.submit(prompt('after removing'))).drop).toBeUndefined()
+    fake.expectClean()
+  })
+
+  for (const command of ['delta-attach', 'delta-share']) {
+    test(`/${command} with a path attaches only after sharing is approved`, async ($, on) => {
+      const fake = fakeThreads(on, { messages: [userText('initial')] })
+      fake.cwd = '/projects'
+      fake.outsideGit.add('/projects')
+      fake.checkoutRoot = '/projects/backend'
+      await $.session.start({ ...sessionStart, cwd: '/projects' })
+      let answer = '[No preference]'
+      fake.answerQuestion = (event) => {
+        const question = event.questions?.[0] ?? event.input?.questions?.[0]
+        if (question.question.includes('Who should see this session?')) {
+          expect(question.question).toContain('Delta will sync this conversation and the Git checkout at /projects/backend')
+          return { result: { answers: { [question.question]: answer } } }
+        }
+      }
+      const invocation = { ...typedDelta('backend'), command }
+      expect(await $.command.run(invocation)).toEqual({})
+      await fake.advance(0)
+      expect(fake.server.thread).toBeUndefined()
+      expect(fake.operations()).not.toContain('attach')
+
+      answer = 'Share with Zed'
+      expect(await $.command.run(invocation)).toEqual({})
+      await fake.advance(0)
+      await fake.settleUntil(() => fake.logs.includes('Added /projects/backend to this Delta thread.'))
+      expect(fake.operations().indexOf('attach')).toBeGreaterThan(fake.operations().indexOf('share'))
+      expect(fake.activeCheckouts.has('/projects/backend')).toBe(true)
+      fake.expectClean()
+    })
+  }
+
+  test('/delta-detach finds an attached checkout by name after Claude changes directories', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('initial')] })
+    fake.cwd = '/projects'
+    fake.outsideGit.add('/projects')
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    await fake.share($)
+    for (const root of ['/projects/ex-terminal', '/projects/delta', '/projects/other/delta']) {
+      fake.checkoutRoot = root
+      expect((await $.command.run(typedDelta(`attach ${root}`))).text).toBe(`Added ${root} to this Delta thread.`)
+    }
+    fake.cwd = '/projects/ex-terminal'
+    expect((await $.command.run(typedDelta('detach delta'))).text)
+      .toContain('/projects/delta\n/projects/other/delta')
+    expect(fake.operations()).not.toContain('detach')
+    expect((await $.command.run(typedDelta('detach /projects/other/delta'))).text)
+      .toBe('Removed /projects/other/delta from this Delta thread. Local files are unchanged.')
+    expect((await $.command.run(typedDelta('detach delta'))).text)
+      .toBe('Removed /projects/delta from this Delta thread. Local files are unchanged.')
+    expect(fake.activeCheckouts.has('/projects/ex-terminal')).toBe(true)
+    fake.expectClean()
+  })
+
+  test("/delta-detach keeps a session's own checkout", async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('initial')] })
+    await $.session.start(sessionStart)
+    expect((await $.command.run(typedDelta('detach .'))).text).toContain("isn't syncing this session")
+    await fake.share($)
+    expect((await $.command.run(typedDelta(`detach ${CHECKOUT}`))).text)
+      .toBe(`${CHECKOUT} is a checkout this session works in, so Delta keeps syncing it while the session syncs.`)
+    // A sibling named through `..` lies outside the session's checkout.
+    expect((await $.command.run(typedDelta('detach ../other'))).text)
+      .toBe("/other isn't a checkout added to this session's Delta thread.")
+    expect(fake.activeCheckouts.has(CHECKOUT)).toBe(true)
+    expect(fake.operations()).not.toContain('detach')
+    // A checkout added from within the session's own is the one a path inside it names.
+    fake.checkoutRoot = `${CHECKOUT}/vendor/lib`
+    expect((await $.command.run(typedDelta(`attach ${CHECKOUT}/vendor/lib`))).text)
+      .toBe(`Added ${CHECKOUT}/vendor/lib to this Delta thread.`)
+    expect((await $.command.run(typedDelta(`detach ${CHECKOUT}/vendor/lib/src`))).text)
+      .toBe(`Removed ${CHECKOUT}/vendor/lib from this Delta thread. Local files are unchanged.`)
+    expect(fake.activeCheckouts.has(CHECKOUT)).toBe(true)
+    expect((await $.command.run(typedDelta(`detach ${CHECKOUT}/vendor`))).text)
+      .toBe(`${CHECKOUT} is a checkout this session works in, so Delta keeps syncing it while the session syncs.`)
+    fake.expectClean()
+  })
+
+  test('/delta-detach removes the innermost added checkout, and a resume restoring checkouts never mounts one removed meanwhile', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('initial')] })
+    fake.cwd = '/projects'
+    fake.outsideGit.add('/projects')
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    await fake.share($)
+    for (const root of ['/projects/outer', '/projects/outer/inner', '/projects/other']) {
+      fake.checkoutRoot = root
+      expect((await $.command.run(typedDelta(`attach ${root}`))).text)
+        .toBe(`Added ${root} to this Delta thread.`)
+    }
+    expect((await $.command.run(typedDelta('detach outer/inner/src'))).text)
+      .toBe('Removed /projects/outer/inner from this Delta thread. Local files are unchanged.')
+    expect(fake.activeCheckouts.has('/projects/outer')).toBe(true)
+    expect((fake.binding() as any).additionalCheckouts.map((tree: any) => tree.directory)).toEqual(['/projects/outer', '/projects/other'])
+
+    await $.session.end(sessionEnd(fake.session))
+    let release!: () => void
+    fake.holdCheckoutMount = new Promise((resolve) => { release = resolve })
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    await fake.settle()
+    // Restoring the first checkout waits on its mount while /delta-detach asks for the second.
+    const removing = $.command.run(typedDelta('detach other'))
+    await fake.settle()
+    fake.holdCheckoutMount = undefined
+    release()
+    expect((await removing).text)
+      .toBe('Removed /projects/other from this Delta thread. Local files are unchanged.')
+    await fake.settleUntil(() => fake.activeCheckouts.has('/projects/outer'))
+    await fake.settle()
+    expect(fake.activeCheckouts.has('/projects/other')).toBe(false)
+    expect((fake.binding() as any).additionalCheckouts.map((tree: any) => tree.directory)).toEqual(['/projects/outer'])
+    fake.expectClean()
+  })
+
+  test('a checkout appearing while the person chooses who sees a share stops it', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('initial')] })
+    fake.cwd = '/projects'
+    fake.outsideGit.add('/projects')
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    // Asked to share the conversation alone, the person answers after `git init` made it a checkout.
+    fake.answerQuestion = (question: any) => {
+      const asked = question.questions?.[0] ?? question.input?.questions?.[0]
+      if (asked.question.includes('Who should see this session?')) fake.outsideGit.delete('/projects')
+      return undefined
+    }
+    expect(await fake.share($)).toBe("Delta didn't share this session: the Git checkout holding this directory changed while you were choosing; retry /delta-share.")
+    expect(fake.server.thread).toBeUndefined()
+    expect(fake.exports).toBe(0)
+    expect(fake.operations()).not.toContain('attach')
+    expect((fake.binding() as any)?.neutralDirectory).toBeUndefined()
+    fake.expectClean()
+  })
+
+  test('Git failing inside a repository stops a share instead of sharing the conversation alone', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('initial')] })
+    await $.session.start(sessionStart)
+    fake.failGit = true
+    expect(await fake.share($)).toContain('Git could not find this directory\'s Git checkout (detected dubious ownership')
+    expect(fake.server.thread).toBeUndefined()
+    expect((fake.binding() as any)?.neutralDirectory).toBeUndefined()
+    fake.failGit = false
+    expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
+    expect(fake.binding()).toMatchObject({ checkout: CHECKOUT })
+    expect((fake.binding() as any).neutralDirectory).toBeUndefined()
+    fake.expectClean()
+  })
+
+  test('sharing outside Git asks which team when there are several, and /delta-attach refuses another team\'s checkout', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('initial')] })
+    fake.cwd = '/projects'
+    fake.outsideGit.add('/projects')
+    fake.organizations = [
+      { id: 'org-1', name: 'Zed', current: true }, { id: 'org-2', name: 'Acme', current: false },
+      { id: 'org-3', name: 'Globex', current: false }, { id: 'org-4', name: 'Initech', current: false },
+    ]
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    let team = 'Cancel'
+    fake.answerQuestion = (question: any) => {
+      const asked = question.questions?.[0] ?? question.input?.questions?.[0]
+      if (asked.question.startsWith('Which team should this session sync to?'))
+        return { result: { answers: { [asked.question]: team } } }
+    }
+    expect(await $.command.run(shareCommand)).toEqual({})
+    await fake.settle()
+    expect(fake.exports).toBe(0)
+    expect(fake.server.thread).toBeUndefined()
+    const asked = (fake.questions[0] as any).questions?.[0] ?? (fake.questions[0] as any).input?.questions?.[0]
+    expect(asked.options.map((option: any) => option.label)).toEqual(['Zed', 'Acme', 'Globex', 'Cancel'])
+
+    // A team beyond the three offered is reached by typing its name.
+    team = 'Initech'
+    expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
+    const audience = fake.questions.map((question: any) => (question.questions ?? question.input?.questions)[0])
+      .find((question: any) => question.question.includes('Who should see this session?'))
+    expect(audience.options[0].label).toBe('Share with Initech')
+    expect(audience.question).toStartWith('This session is outside a Git repository,')
+    expect(audience.question).toContain('Delta will sync only the conversation.')
+    expect(audience.question).toContain('You can add a Git checkout with /delta-attach <path>.')
+    expect(fake.delta().find((argv) => argv.includes('create'))).toContain('org-4')
+    expect(fake.binding()).toMatchObject({ organization: 'org-4', neutralDirectory: '/projects' })
+
+    fake.checkoutRoot = '/projects/backend'
+    fake.files.set('/projects/backend/.delta/settings.json', policy('private', 'org-1'))
+    expect((await $.command.run(typedDelta('attach backend'))).text).toBe('Delta could not record files in /projects/backend: Its Delta settings sync it to Zed, not to this thread\'s team, Initech.')
+    expect((fake.binding() as any).additionalCheckouts).toBeUndefined()
+    expect(fake.operations()).not.toContain('attach')
     fake.expectClean()
   })
 
