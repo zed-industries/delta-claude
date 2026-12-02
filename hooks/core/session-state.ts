@@ -53,6 +53,11 @@ export type Binding = {
   worktreeReturn?: { checkout: string; checkoutReference: string }
   /** User checkouts added to the thread, separate from Delta's joined mounts. */
   additionalCheckouts?: { directory: string; reference: string }[]
+  /**
+   * The directory outside any Git checkout a session was shared from. Such a session has no checkout
+   * of its own: it syncs the conversation, and only the checkouts added to it in `additionalCheckouts`.
+   */
+  neutralDirectory?: string
   /** Local identity saved before membership, so a lost attach receipt cannot create another worktree. */
   pendingWorktree?: { directory: string; reference: string }
   /**
@@ -609,7 +614,7 @@ function unbound(session: string): Binding {
 /** The directory a binding's records are checked against, or undefined while setup is incomplete. */
 export function boundDirectory(binding?: Binding): string | undefined {
   if (!binding?.thread) return
-  return binding.joined ? binding.directory : binding.checkout
+  return binding.joined ? binding.directory : binding.checkout ?? binding.neutralDirectory
 }
 
 export async function report(host: Host, error: unknown) {

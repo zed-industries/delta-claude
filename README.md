@@ -162,6 +162,17 @@ access the thread can see the added worktree. If Delta can't sync the checkout,
 it says so and Claude can still use the directory. Startup `--add-dir` is not
 recorded by Delta.
 
+A session started outside any Git checkout, such as a folder holding several
+repositories, can be shared too: `/delta-share` syncs its conversation without a
+checkout, and asks which team to use when you're in several. `/delta add <path>`
+adds the Git checkout at `<path>` to the thread of any syncing session, without
+changing which directories Claude can use. Resuming the session mounts those
+checkouts again; a fork of the session syncs only its conversation until you add
+checkouts to it. `/delta remove <path>` stops syncing a checkout added with
+`/delta add` or `/add-dir` and removes it from the thread, leaving its files as
+they are. Delta refuses a checkout whose `.delta/settings.json` names a
+different team than the thread's, whether it's added with `/delta add` or `/add-dir`.
+
 ## Privacy
 
 Delta stores what a recorded session contains: your conversation, including tool

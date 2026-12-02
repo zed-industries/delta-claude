@@ -32,6 +32,8 @@ export type AudienceChoices = {
    * keep its audience through `/delta share`; changing it to private uses `/delta unshare`.
    */
   synced: boolean
+  /** The session shares from outside a Git checkout, so only the checkouts added to it sync code. */
+  neutral?: boolean
 }
 
 /** The tag above the question; Claude Code allows at most 12 characters. */
@@ -49,8 +51,12 @@ export async function chooseShareAudience(interaction: Interaction, choices: Aud
   const team = choices.team === undefined ? undefined : `Share with ${choices.team}`
   const options = [...team ? [team] : [], choices.synced ? KEEP : JUST_ME]
   const answer = await interaction.ask(
-    "Who should see this session? Delta syncs its conversation and a copy of this checkout's code, " +
-    `including uncommitted changes, to DeltaDB. To invite people by email instead, select ${TYPE_SOMETHING} ` +
+    (choices.neutral
+      ? 'Who should see this session? Delta syncs its conversation to DeltaDB, and a copy of the code of each ' +
+        'checkout you add with /delta add, including uncommitted changes. '
+      : "Who should see this session? Delta syncs its conversation and a copy of this checkout's code, " +
+        'including uncommitted changes, to DeltaDB. ') +
+    `To invite people by email instead, select ${TYPE_SOMETHING} ` +
     'and enter their addresses, separated by commas.',
     { options: options.length < 2 ? [...options, CANCEL] : options, header: HEADER })
   // Desktop's Skip button answers with this sentinel rather than dismissing the question.

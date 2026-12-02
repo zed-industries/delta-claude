@@ -31,6 +31,23 @@ export function isWithin(path: string, directory: string): boolean {
   return inner === outer || inner.startsWith(`${outer}/`)
 }
 
+/**
+ * An absolute `path` with its `.` and `..` segments resolved and repeated separators collapsed, without touching
+ * disk, as a shell resolves a typed path. Its root stays as written, and `..` never climbs above it.
+ */
+export function lexicalPath(path: string): string {
+  const root = /^(?:\\\\\?\\(?:UNC\\[^\\]+\\[^\\]+\\|[a-z]:\\)|[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/]?|\/)/i
+    .exec(path)?.[0] ?? ''
+  const separator = root.includes('\\') ? '\\' : '/'
+  const segments: string[] = []
+  for (const segment of path.slice(root.length).split(/[\\/]+/)) {
+    if (segment === '..') segments.pop()
+    else if (segment && segment !== '.') segments.push(segment)
+  }
+  const base = /[\\/]$/.test(root) || !segments.length ? root : `${root}${separator}`
+  return `${base}${segments.join(separator)}`
+}
+
 /** Whether a value names an absolute filesystem path on Unix or Windows, without touching disk. */
 export function isAbsolutePath(value: unknown): value is string {
   if (typeof value !== 'string' || value.includes('\0')) return false

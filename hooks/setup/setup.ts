@@ -333,39 +333,10 @@ async function askAndWrite(env: SetupEnv, interaction: Interaction): Promise<Set
   // The team comes first, so sessions land in an organization they can later be shared from: a
   // thread's organization never changes once it syncs, and a personal one has nobody to share with.
   const login = await env.login().catch(() => undefined)
-  const teams = organizations.filter((org) => !isPersonalOrganization(org, login))
-  const personalOrganization = organizations.find((org) => isPersonalOrganization(org, login))
-  // An account with teams is offered the current one and up to two others; one with none is offered
-  // to create one. Either may instead keep its sessions in its personal organization. A typed answer
-  // names a team: an existing one by its exact name or id (an ambiguous name asks again), or else a new
-  // one, created once confirmed. Going back from a new team returns here.
-  const current = teams.find((org) => org.current) ?? teams[0]
-  const offered = current ? [current, ...teams.filter((org) => org !== current)].slice(0, MAX_ORGANIZATION_OPTIONS) : []
-  const alternative = personalOrganization ? KEEP_PERSONAL : 'Cancel'
-  const question = teams.length
-    ? 'Which team should sessions from this repository sync to? Only you see a session until you share it. ' +
-      `To create a new team, select ${TYPE_SOMETHING} and enter its name; creating a team makes sharing easier.`
-    : 'Create a team to more easily share sessions with others. Only you see a session until you share it, ' +
-      'or skip this step to keep sessions to yourself.'
-  const options = teams.length
-    ? [...offered.map((org) => organizationLabel(org, organizations)), alternative]
-    : [CREATE_ORGANIZATION, alternative]
-  let chosen: Organization | SetupOutcome | 'declined' | undefined
-  while (!chosen || chosen === 'declined') {
-    // Only what the labels can't say gets a hint: which team Delta has selected.
-    const answer = await interaction.ask(question, {
-      options, header: 'Team',
-      ...current?.current ? { descriptions: { [organizationLabel(current, organizations)]: 'Current team' } } : {},
-    })
-    if (answer === 'Cancel') return CANCELLED
-    chosen = answer === KEEP_PERSONAL ? personalOrganization
-      : answer === CREATE_ORGANIZATION ? await offerNewOrganization(env, interaction)
-      // With no team to choose, a typed answer is the new team's name.
-      : !teams.length ? await createTeam(env, interaction, answer)
-      : matchOrganization(answer, organizations) ?? await confirmNewTeam(env, interaction, answer, organizations)
-  }
-  if ('status' in chosen) return chosen
-  const team = chosen
+  const team = await chooseTeam(env, interaction, organizations, login,
+    'Which team should sessions from this repository sync to? Only you see a session until you share it. ' +
+    `To create a new team, select ${TYPE_SOMETHING} and enter its name; creating a team makes sharing easier.`)
+  if ('status' in team) return team
 
   const labels = modeLabels(team, isPersonalOrganization(team, login))
   const answer = await interaction.ask(
@@ -410,6 +381,47 @@ async function askAndWrite(env: SetupEnv, interaction: Interaction): Promise<Set
       ? `${saved} Syncing this session now.`
       : `${saved} This session couldn't start syncing now; use /delta-share once Claude is idle.`,
   }
+}
+
+/**
+ * Ask which team sessions sync to, with `question` when the account has teams: the setup wizard's
+ * first step, and a share's from outside a checkout. Answers the team, or setup's outcome when the
+ * question ended there.
+ */
+export async function chooseTeam(
+  env: SetupEnv, interaction: Interaction, organizations: readonly Organization[], login: string | undefined,
+  question: string,
+): Promise<Organization | SetupOutcome> {
+  const teams = organizations.filter((org) => !isPersonalOrganization(org, login))
+  const personalOrganization = organizations.find((org) => isPersonalOrganization(org, login))
+  // An account with teams is offered the current one and up to two others; one with none is offered
+  // to create one. Either may instead keep its sessions in its personal organization. A typed answer
+  // names a team: an existing one by its exact name or id (an ambiguous name asks again), or else a new
+  // one, created once confirmed. Going back from a new team returns here.
+  const current = teams.find((org) => org.current) ?? teams[0]
+  const offered = current ? [current, ...teams.filter((org) => org !== current)].slice(0, MAX_ORGANIZATION_OPTIONS) : []
+  const alternative = personalOrganization ? KEEP_PERSONAL : 'Cancel'
+  const asked = teams.length ? question
+    : 'Create a team to more easily share sessions with others. Only you see a session until you share it, ' +
+      'or skip this step to keep sessions to yourself.'
+  const options = teams.length
+    ? [...offered.map((org) => organizationLabel(org, organizations)), alternative]
+    : [CREATE_ORGANIZATION, alternative]
+  let chosen: Organization | SetupOutcome | 'declined' | undefined
+  while (!chosen || chosen === 'declined') {
+    // Only what the labels can't say gets a hint: which team Delta has selected.
+    const answer = await interaction.ask(asked, {
+      options, header: 'Team',
+      ...current?.current ? { descriptions: { [organizationLabel(current, organizations)]: 'Current team' } } : {},
+    })
+    if (answer === 'Cancel') return CANCELLED
+    chosen = answer === KEEP_PERSONAL ? personalOrganization
+      : answer === CREATE_ORGANIZATION ? await offerNewOrganization(env, interaction)
+      // With no team to choose, a typed answer is the new team's name.
+      : !teams.length ? await createTeam(env, interaction, answer)
+      : matchOrganization(answer, organizations) ?? await confirmNewTeam(env, interaction, answer, organizations)
+  }
+  return chosen
 }
 
 /**

@@ -10,7 +10,9 @@ import {
 } from '../recording/delivery'
 import { CONTRACT_TIMEOUT_MS, requireContract, resolveCli, threadCreate } from '../cli/delta-cli'
 import { authenticationHost, claudeInteraction, notifyOnce, setupEnv } from './interaction'
-import { attachWorktree, beginRestoreCheckout, checkoutNeedsMount, mountCheckout } from '../sharing/checkout'
+import {
+  attachWorktree, beginRestoreCheckout, checkoutNeedsMount, mountCheckout, restoreAdditionalCheckouts,
+} from '../sharing/checkout'
 import { adoptFork, isRecordedFork } from '../sharing/fork'
 import { beginRestore, claimHandoff, pendingHandoff, startParticipation } from '../sharing/join'
 import { hasInteractiveSurface, sessionSurfaces } from '../sharing/lifecycle'
@@ -289,6 +291,13 @@ async function activateSession(host: Host, session: string, isCurrent: () => boo
     if (needsCheckoutMount) {
       beginRestoreCheckout(host, session)
       return
+    }
+    // A session shared from outside a checkout has only the checkouts added to it to mount again. Each
+    // failure is reported on its own, and the session records its conversation either way.
+    if (binding.snapshot && binding.neutralDirectory && !binding.checkout && binding.additionalCheckouts?.length) {
+      void restoreAdditionalCheckouts(host, binding, async () => {
+        if (!ownsActivation()) throw new Error('The session changed while its checkouts were being restored')
+      }).catch(() => { /* only a session no longer active stops this, and it has nothing left to restore */ })
     }
     if (binding.snapshot && boundDirectory(binding)) {
       if (recordsOffline(session, binding)) {

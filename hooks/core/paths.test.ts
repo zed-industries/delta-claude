@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { isAbsolutePath, isWithin, samePath } from './paths'
+import { isAbsolutePath, isWithin, lexicalPath, samePath } from './paths'
 
 test('absolute paths require a Unix root, Windows drive root, or UNC share', () => {
   for (const path of ['/', '/work/my repo', 'C:/work/repo', String.raw`C:\repo`, String.raw`\\server\share`,
@@ -24,4 +24,16 @@ test("Windows paths compare without the \\\\?\\ prefix Delta's canonical paths c
   expect(samePath(String.raw`\\?\UNC\server\share\x`, String.raw`\\server\share\x`)).toBe(true)
   expect(isWithin(String.raw`C:\Users\a\x\src`, String.raw`\\?\C:\Users\a\x`)).toBe(true)
   expect(samePath(String.raw`\\?\C:\a`, String.raw`C:\b`)).toBe(false)
+})
+
+test('a lexical path resolves . and .. segments within its root, keeping the root as written', () => {
+  expect(lexicalPath('/work/backend/../frontend')).toBe('/work/frontend')
+  expect(lexicalPath('/work/./backend//src/')).toBe('/work/backend/src')
+  expect(lexicalPath('/work/..')).toBe('/')
+  expect(lexicalPath('/..')).toBe('/')
+  expect(lexicalPath(String.raw`C:\work\backend/../frontend`)).toBe(String.raw`C:\work\frontend`)
+  expect(lexicalPath('C:/work/../..')).toBe('C:/')
+  expect(lexicalPath(String.raw`\\server\share\work\..\..`)).toBe('\\\\server\\share\\')
+  expect(lexicalPath(String.raw`\\?\C:\work\..\repo`)).toBe(String.raw`\\?\C:\repo`)
+  expect(lexicalPath(String.raw`\\?\UNC\server\share\a\..`)).toBe('\\\\?\\UNC\\server\\share\\')
 })

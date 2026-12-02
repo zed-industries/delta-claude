@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
-import { exportForkPoints, forkedMessages, forkOriginOf, forkPoints } from './fork'
+import { exportForkPoints, forkedMessages, forkOriginOf, forkPoints, forksWithoutWorktrees } from './fork'
 
 describe('forked conversations', () => {
   test("a fork names the session it was copied from, as /fork's and /branch's transcripts each say", () => {
@@ -95,6 +95,14 @@ describe('forked conversations', () => {
       assistant('e', [text('On it')]),
     ]
     expect(forkedMessages(rows, new Set(['a', 'b'])).map(({ uuid }) => uuid)).toEqual(['d', 'e'])
+  })
+
+  test("a fork starts without its parent's worktrees when it has its own checkout or its parent shared outside Git", () => {
+    expect(forksWithoutWorktrees({ checkout: '/repo' }, undefined)).toBe(false)
+    expect(forksWithoutWorktrees({ checkout: '/repo' }, '/repo/.claude/worktrees/fork')).toBe(true)
+    // The checkouts added to a session shared outside Git are mounted only by that session.
+    expect(forksWithoutWorktrees({ neutralDirectory: '/projects' }, undefined)).toBe(true)
+    expect(forksWithoutWorktrees({}, undefined)).toBe(false)
   })
 })
 

@@ -10,7 +10,8 @@ import { DeltaCommandError, FORK_CONTRACT_VERSION } from '../cli/thread-commands
 import { isJsonObject } from '../core/json'
 import { samePath } from '../core/paths'
 import {
-  type Binding, type ExportEnd, load, producerOf, save, savedSessions, serial, storedBinding, transcriptPathOf,
+  type Binding, boundDirectory, type ExportEnd, load, producerOf, save, savedSessions, serial, storedBinding,
+  transcriptPathOf,
 } from '../core/session-state'
 import type { Host } from '../core/host'
 import { expectedTranscript } from '../core/transcript'
@@ -170,7 +171,7 @@ export async function adoptFork(host: Host, session: string, isCurrent: () => bo
         externalId: session,
         parent: {
           reference: parent.locator ?? parent.thread, name: origin.name,
-          fork: { externalId: producerOf(parent), after, withoutWorktrees: !!ownCheckout },
+          fork: { externalId: producerOf(parent), after, withoutWorktrees: forksWithoutWorktrees(parent, ownCheckout) },
         },
       })
       break
@@ -193,18 +194,31 @@ export async function adoptFork(host: Host, session: string, isCurrent: () => bo
       ...current, thread, ...locator ? { locator } : {}, snapshot: true, transcript, forkedFrom: parent.thread,
       ...checkout.checkout ? { checkout: checkout.checkout } : {},
       ...checkout.checkoutReference ? { checkoutReference: checkout.checkoutReference } : {},
+      // A fork of a session shared outside Git shares from the same directory, as its parent did.
+      ...!checkout.checkout && parent.neutralDirectory ? { neutralDirectory: parent.neutralDirectory } : {},
       ...parent.autoUpload ? { autoUpload: parent.autoUpload } : {},
       ...parent.organization ? { organization: parent.organization } : {},
       ...parent.visibility ? { visibility: parent.visibility } : {},
     }
     // What the fork said before it recorded, read last so a row stored after this records live.
     for (const { uuid, message } of forkedMessages(await readRows(host, transcript), parentRows)) {
-      for (const update of messageUpdates(message, uuid, undefined, { root: forked.checkout }))
+      for (const update of messageUpdates(message, uuid, undefined, { root: boundDirectory(forked) }))
         forked = await stageRecord(host, forked, { update })
     }
     await save(host, forked)
     return forked
   })
+}
+
+/**
+ * Whether a fork's thread starts without its parent's worktrees: when the fork works in a checkout of its
+ * own, and when the parent was shared outside Git. Such a fork mounts none of the checkouts added to its
+ * parent, so it would list worktrees nothing syncs while its edits reached the parent's thread.
+ */
+export function forksWithoutWorktrees(
+  parent: Pick<Binding, 'checkout' | 'neutralDirectory'>, ownCheckout: string | undefined,
+): boolean {
+  return !!ownCheckout || (!parent.checkout && !!parent.neutralDirectory)
 }
 
 /**
