@@ -411,8 +411,13 @@ describe('subagents', () => {
     fake.childAppendOffline = true
     const agentId = await spawn($)
     await $.turn.start({ ...turnStart('interrupted', 'Inspect the parser'), agentId } as never)
-    await fake.settle()
+    await fake.settleUntil(() => fake.childWatches.has(agentId))
+    const watch = fake.childWatches.get(agentId)!
+    watch.exit(1)
+    await fake.settleUntil(() => watch.closed)
     await $.session.end({ reason: 'other', sessionId: fake.session, resume: { id: fake.session } } as never)
+    await fake.advance(1_000)
+    expect(fake.childWatches.get(agentId)).toBe(watch)
     fake.childAppendOffline = false
     await $.session.start(sessionStart)
     await fake.settle()
@@ -803,8 +808,12 @@ describe('Delta threads as subagents', () => {
       record.update?.sessionUpdate === 'state_update' && record.update.state === 'running') &&
       fake.childWatches.has(agentId))
     const appends = fake.operations().filter((operation) => operation === 'append').length
-    // The child is inside a long tool call, so nothing it records would carry the fence; its watch does.
+    // Delta takes over during a disconnect while the child is in a long tool call with no appends.
+    const watch = fake.childWatches.get(agentId)!
+    watch.frame(cliFixture('error', { error: { code: 'failed', reason: 'remote', message: 'disconnected', retryable: true } }))
+    await fake.settleUntil(() => watch.closed)
     fake.supersedeChild(agentId)
+    await fake.advance(1_000)
     await fake.settleUntil(() => fake.taskStops.includes(agentId))
     expect(fake.taskStops).toEqual([agentId])
     expect(fake.operations().filter((operation) => operation === 'append')).toHaveLength(appends)
