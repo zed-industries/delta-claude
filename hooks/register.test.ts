@@ -632,6 +632,67 @@ describe('sharing', () => {
       .toBe("/other isn't a checkout added to this session's Delta thread.")
     expect(fake.activeCheckouts.has(CHECKOUT)).toBe(true)
     expect(fake.operations()).not.toContain('detach')
+    // A checkout added from within the session's own is the one a path inside it names.
+    fake.checkoutRoot = `${CHECKOUT}/vendor/lib`
+    expect((await $.command.run(typedDelta(`add ${CHECKOUT}/vendor/lib`))).text).toBe(`Delta is recording files in ${CHECKOUT}/vendor/lib.`)
+    expect((await $.command.run(typedDelta(`remove ${CHECKOUT}/vendor/lib/src`))).text)
+      .toBe(`Delta stopped syncing ${CHECKOUT}/vendor/lib and removed it from this session's thread. Its files are unchanged.`)
+    expect(fake.activeCheckouts.has(CHECKOUT)).toBe(true)
+    expect((await $.command.run(typedDelta(`remove ${CHECKOUT}/vendor`))).text)
+      .toBe(`${CHECKOUT} is a checkout this session works in, so Delta keeps syncing it while the session syncs.`)
+    fake.expectClean()
+  })
+
+  test('/delta remove detaches the innermost added checkout, and a resume restoring checkouts never mounts one removed meanwhile', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('initial')] })
+    fake.cwd = '/projects'
+    fake.outsideGit.add('/projects')
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    await fake.share($)
+    for (const root of ['/projects/outer', '/projects/outer/inner', '/projects/other']) {
+      fake.checkoutRoot = root
+      expect((await $.command.run(typedDelta(`add ${root}`))).text).toBe(`Delta is recording files in ${root}.`)
+    }
+    expect((await $.command.run(typedDelta('remove outer/inner/src'))).text)
+      .toBe("Delta stopped syncing /projects/outer/inner and removed it from this session's thread. Its files are unchanged.")
+    expect(fake.activeCheckouts.has('/projects/outer')).toBe(true)
+    expect((fake.binding() as any).additionalCheckouts.map((tree: any) => tree.directory)).toEqual(['/projects/outer', '/projects/other'])
+
+    await $.session.end(sessionEnd(fake.session))
+    let release!: () => void
+    fake.holdCheckoutMount = new Promise((resolve) => { release = resolve })
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    await fake.settle()
+    // Restoring the first checkout waits on its mount while /delta remove asks for the second.
+    const removing = $.command.run(typedDelta('remove other'))
+    await fake.settle()
+    fake.holdCheckoutMount = undefined
+    release()
+    expect((await removing).text)
+      .toBe("Delta stopped syncing /projects/other and removed it from this session's thread. Its files are unchanged.")
+    await fake.settleUntil(() => fake.activeCheckouts.has('/projects/outer'))
+    await fake.settle()
+    expect(fake.activeCheckouts.has('/projects/other')).toBe(false)
+    expect((fake.binding() as any).additionalCheckouts.map((tree: any) => tree.directory)).toEqual(['/projects/outer'])
+    fake.expectClean()
+  })
+
+  test('a checkout appearing while the person chooses who sees a share stops it', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('initial')] })
+    fake.cwd = '/projects'
+    fake.outsideGit.add('/projects')
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    // Asked to share the conversation alone, the person answers after `git init` made it a checkout.
+    fake.answerQuestion = (question: any) => {
+      const asked = question.questions?.[0] ?? question.input?.questions?.[0]
+      if (asked.question.startsWith('Who should see this session?')) fake.outsideGit.delete('/projects')
+      return undefined
+    }
+    expect(await fake.share($)).toBe("Delta didn't share this session: the Git checkout holding this directory changed while you were choosing; retry /delta-share.")
+    expect(fake.server.thread).toBeUndefined()
+    expect(fake.exports).toBe(0)
+    expect(fake.operations()).not.toContain('attach')
+    expect((fake.binding() as any)?.neutralDirectory).toBeUndefined()
     fake.expectClean()
   })
 

@@ -290,7 +290,7 @@ export type SessionState = {
   moving?: true
   /** The latest handling of a `worktrees` event; the next one waits for it. */
   mountRefresh?: Promise<void>
-  /** Accepted `/add-dir` commands are reconciled in order. */
+  /** Added directories (`/add-dir`, `/delta add`), removals and restores of them run in order. */
   addingDirectories?: Promise<void>
   /** Last Desktop flag-layer directory grants; the first read is only a baseline. */
   desktopDirectoryGrants?: string[]

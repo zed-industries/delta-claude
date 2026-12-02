@@ -131,7 +131,7 @@ export async function recordDirectory(host: Host, session: string, added: string
   const runtime = sessions.get(session)
   if (!runtime || activation.session !== session) return { kind: 'not recording' }
   const active = stillActive(session)
-  const task = (runtime.addingDirectories ?? Promise.resolve()).then(async (): Promise<DirectoryOutcome> => {
+  return inDirectoryOrder(runtime, async (): Promise<DirectoryOutcome> => {
     await autoActivating.get(session)
     const binding = runtime.binding
     if (!active() || !binding?.snapshot || !binding.thread || binding.stopped || binding.continuedIn ||
@@ -178,10 +178,6 @@ export async function recordDirectory(host: Host, session: string, added: string
     }
     return { kind: 'added', directory }
   }).catch((error): DirectoryOutcome => ({ kind: 'failed', reason: directoryFailureReason(added, error) }))
-  const queued = task.then(() => {})
-  runtime.addingDirectories = queued
-  try { return await task }
-  finally { if (runtime.addingDirectories === queued) runtime.addingDirectories = undefined }
 }
 
 /**
@@ -202,16 +198,18 @@ export async function removeDirectory(host: Host, session: string, path: string)
   const runtime = sessions.get(session)
   if (!runtime || activation.session !== session) return { kind: 'not recording' }
   const active = stillActive(session)
-  const task = (runtime.addingDirectories ?? Promise.resolve()).then(async (): Promise<RemovedDirectory> => {
+  return inDirectoryOrder(runtime, async (): Promise<RemovedDirectory> => {
     const binding = runtime.binding
     if (!active() || !binding?.snapshot || !binding.thread || binding.stopped || binding.continuedIn ||
         binding.joinTransition || requests.join || requests.share) return { kind: 'not recording' }
     const thread = binding.thread
-    if (binding.checkout && isWithin(path, binding.checkout)) return { kind: 'own', directory: binding.checkout }
-    const mounted = binding.mounts?.find((tree) => isWithin(path, tree.directory))
-    if (mounted) return { kind: 'own', directory: mounted.directory }
-    // Matched by path rather than Git, so a checkout deleted from disk can still be removed.
-    const added = binding.additionalCheckouts?.find((tree) => isWithin(path, tree.directory))
+    // Matched by path rather than Git, so a checkout deleted from disk can still be removed. The innermost
+    // checkout holding `path` is the one meant, whether it was added or is the session's own.
+    const own = innermost([...binding.checkout ? [{ directory: binding.checkout }] : [], ...binding.mounts ?? []]
+      .filter((tree) => isWithin(path, tree.directory)))
+    const added = innermost((binding.additionalCheckouts ?? []).filter((tree) => isWithin(path, tree.directory)))
+    if (own && !(added && isWithin(added.directory, own.directory) && !samePath(added.directory, own.directory)))
+      return { kind: 'own', directory: own.directory }
     if (!added) return { kind: 'absent' }
     try {
       await releaseCheckout(host, session, added.directory)
@@ -239,10 +237,23 @@ export async function removeDirectory(host: Host, session: string, path: string)
     })
     return { kind: 'removed', directory: added.directory }
   }).catch((error): RemovedDirectory => ({ kind: 'failed', reason: errorText(error).replace(/[.\s]+$/, '') }))
-  const queued = task.then(() => {})
+}
+
+/**
+ * Run `work` after every add, remove and restore of the session's added checkouts queued before it, so
+ * none of them sees another halfway through.
+ */
+async function inDirectoryOrder<T>(runtime: { addingDirectories?: Promise<void> }, work: () => Promise<T>): Promise<T> {
+  const task = (runtime.addingDirectories ?? Promise.resolve()).then(work)
+  const queued = task.then(() => {}, () => {})
   runtime.addingDirectories = queued
   try { return await task }
   finally { if (runtime.addingDirectories === queued) runtime.addingDirectories = undefined }
+}
+
+/** The checkout among `trees`, which all hold one path, that lies within all the others. */
+function innermost<T extends { directory: string }>(trees: readonly T[]): T | undefined {
+  return trees.reduce<T | undefined>((inner, tree) => !inner || isWithin(tree.directory, inner.directory) ? tree : inner, undefined)
 }
 
 function directoryFailureReason(directory: string, error: unknown): string {
@@ -260,13 +271,21 @@ async function directoryFailure(host: Host, directory: string, error: unknown) {
 /** Restore only this session's existing user checkouts; joined sessions get Delta's own mounts. */
 export async function restoreAdditionalCheckouts(host: Host, binding: Binding, check: () => Promise<void>) {
   if (binding.joined) return
+  const { session } = binding
   for (const checkout of binding.additionalCheckouts ?? []) {
     await check()
-    try { await worktreeMount(host, { session: binding.session, ...checkout, check }) }
-    catch (error) {
+    // In order with /delta add and /delta remove, and only while still saved, so a checkout removed
+    // meanwhile stays removed.
+    await inDirectoryOrder(stateFor(session), async () => {
       await check()
-      await directoryFailure(host, checkout.directory, error)
-    }
+      const saved = (await serial(() => load(host, session))).additionalCheckouts
+      if (!saved?.some((tree) => samePath(tree.directory, checkout.directory) && tree.reference === checkout.reference)) return
+      try { await worktreeMount(host, { session, ...checkout, check }) }
+      catch (error) {
+        await check()
+        await directoryFailure(host, checkout.directory, error)
+      }
+    })
   }
 }
 

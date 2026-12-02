@@ -292,7 +292,7 @@ async function prepareShare(host: Host, request: ShareRequest, emails?: string[]
   const audience = emails
     ? await chooseAudience(host, session, emails, place, organization) : request.audience ?? { kind: 'organization' }
   if (audience.kind === 'none') return audience.reason ? { text: audience.reason } : {}
-  return { run: () => share(host, request, binding, audience, organization) }
+  return { run: () => share(host, request, binding, place, audience, organization) }
 }
 
 /**
@@ -322,7 +322,8 @@ async function chooseNeutralTeam(host: Host): Promise<{ organization?: string } 
 }
 
 async function share(
-  host: Host, request: ShareRequest, binding: Binding, audience: ShareAudience, chosenOrganization?: string,
+  host: Host, request: ShareRequest, binding: Binding, approved: SharePlace, audience: ShareAudience,
+  chosenOrganization?: string,
 ): Promise<ShareOutcome> {
   const { session } = request
   const check = () => assertShareSession(host, request)
@@ -338,6 +339,10 @@ async function share(
   // Every recorded path is shown relative to the checkout this share attaches, or the directory it shares from.
   const { root, neutral } = await sharePlace(host, binding)
   await assertShareSession(host, request)
+  // The person was asked about what `approved` shares: a checkout that appeared or went away since would
+  // share code they agreed to keep out, or leave out code they agreed to share.
+  if (neutral !== approved.neutral || !samePath(root, approved.root))
+    throw new ShareRefusalError('the Git checkout holding this directory changed while you were choosing; retry /delta-share')
   // Refused before the snapshot, so a refusal leaves no thread or staged records behind.
   const joined = await joinedBindingAt(host, root)
   if (joined) throw new ShareRefusalError(joinedCheckoutRefusal(root, joined))
