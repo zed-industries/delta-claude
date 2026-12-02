@@ -14,6 +14,7 @@ import {
   rememberToolResults, runningUpdate, stageOutboxRecord,
 } from '../recording/delivery'
 import { deliveryRetryDelay } from '../recording/delivery-policy'
+import { reconnectDelay } from '../cli/command-outcomes'
 import {
   hasWorktreeMount, stopWorktreeMount, threadCreate, threadWatch, verifiedContract, watchEvents, worktreeAttach,
 } from '../cli/delta-cli'
@@ -557,42 +558,54 @@ function takeOverChild(host: Host, child: ChildRuntime, sequence: number) {
 /**
  * While a child's turn runs, watch its thread so a stop or a message in Delta, which supersedes that
  * turn, stops Claude within moments rather than at the child's next append, which a long tool call
- * can hold back. A watch that fails is reported and not retried: the next append's fence still stops
- * the turn.
+ * can hold back. A reconnected watch reports the current turn in its ready frame, including a
+ * takeover that happened while disconnected.
  */
 function watchChildTurn(host: Host, child: ChildRuntime, binding: ChildBinding) {
   const sequence = binding.execution?.sequence
   const reference = binding.reference
-  if (sequence === undefined || !reference || child.turnWatch?.sequence === sequence) return
+  if (sequence === undefined || !reference || child.turnWatch?.sequence === sequence ||
+      children.get(child.agentId) !== child) return
   child.turnWatch?.stop()
-  let stopped = false
+  const cancel = new AbortController()
+  const ownsTurn = async () => (await loadChild(host, child)).execution?.sequence === sequence && !cancel.signal.aborted
   let stream: ReturnType<Host['process']['spawn']> | undefined
+  const closeStream = () => {
+    void stream?.return({ code: null, signal: 'SIGTERM' }).catch(() => {})
+    stream = undefined
+  }
   const watch = {
     sequence,
     stop: () => {
-      stopped = true
-      void stream?.return({ code: null, signal: 'SIGTERM' }).catch(() => {})
+      cancel.abort()
+      closeStream()
     },
   }
   child.turnWatch = watch
   void (async () => {
-    stream = await threadWatch(host, reference, {
-      externalId: child.agentId,
-      // The turn may have ended while the delivery that asked for this watch ran.
-      proceed: async () => !stopped && (await loadChild(host, child)).execution?.sequence === sequence,
-    })
-    // A stop while the watch was spawning found no process to end; the `finally` below ends it.
-    if (!stream || stopped) return
-    for await (const event of watchEvents(stream)) {
-      if (stopped) return
-      const turn = event.type === 'producer.turn' ? event : event.type === 'ready' ? event.producer?.turn : undefined
-      if (turn?.sequence === sequence && turn.status === 'superseded') {
-        if ((await loadChild(host, child)).execution?.sequence === sequence) takeOverChild(host, child, sequence)
-        return
+    for (let attempt = 0; !cancel.signal.aborted; attempt++) {
+      try {
+        stream = await threadWatch(host, reference, { externalId: child.agentId, proceed: ownsTurn })
+        if (!stream || cancel.signal.aborted) return
+        for await (const event of watchEvents(stream)) {
+          if (cancel.signal.aborted) return
+          const turn = event.type === 'producer.turn' ? event : event.type === 'ready' ? event.producer?.turn : undefined
+          if (turn?.sequence === sequence && turn.status === 'superseded') {
+            if (await ownsTurn()) takeOverChild(host, child, sequence)
+            return
+          }
+        }
+      } catch (error) {
+        if (classifyCommandFailure(error) === 'permanent') throw error
+        if (attempt === 0 && !cancel.signal.aborted) await reportChild(host, child, error)
+      } finally {
+        closeStream()
       }
+      if (!cancel.signal.aborted) await host.clock.sleep(reconnectDelay(attempt), { signal: cancel.signal })
     }
-  })().catch((error) => reportChild(host, child, error)).finally(() => {
-    watch.stop()
+  })().catch((error) => {
+    if (!cancel.signal.aborted) return reportChild(host, child, error)
+  }).finally(() => {
     if (child.turnWatch === watch) child.turnWatch = undefined
   })
 }
@@ -741,6 +754,7 @@ export async function rememberChild(host: Host, session: string, agentId: string
 export function forgetSubagents(session: string) {
   for (const [agentId, child] of children) {
     if (child.session !== session) continue
+    child.turnWatch?.stop()
     child.retryTimer?.cancel()
     child.pendingCaptures.clear()
     children.delete(agentId)
