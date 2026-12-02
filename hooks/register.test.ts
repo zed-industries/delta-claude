@@ -2025,8 +2025,7 @@ describe('native turns', () => {
           kind: 'execute', status: 'in_progress', rawInput: { command }, _meta,
         },
         callFirst ? {
-          sessionUpdate: 'tool_call_update', toolCallId: id, status: 'in_progress',
-          rawOutput: output, name: 'Bash', title: command, kind: 'execute', _meta,
+          ...result, status: 'in_progress', name: 'Bash', title: command, kind: 'execute',
         } : {
           sessionUpdate: 'tool_call_update', toolCallId: id, status: 'failed', rawOutput: 'Tool failed.',
           content: [{ type: 'content', content: { type: 'text', text: 'Tool failed.' } }], _meta,

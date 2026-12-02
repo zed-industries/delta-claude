@@ -975,7 +975,10 @@ export async function recordToolCall(host: Host, e: HookEvent<'tool.call'>, next
       // The call's input row may not be stored yet, so this record names the call itself; the event
       // carries the tool's arguments beside its reserved keys.
       : [{ ...update, status: 'in_progress', name: e.tool,
-        ...toolInfo(e.tool, e, root) }]).map(liveActivity)
+        ...toolInfo(e.tool, e, root),
+        ...(e.tool === 'Bash' && typeof result.result === 'string' && result.result.length
+          ? { content: [{ type: 'content', content: { type: 'text', text: result.result } }] } : {}),
+      }]).map(liveActivity)
     if (hold) holdRows(runtime, updates, runtime.currentTurnId)
     else await persistUpdates(host, session, updates, turnSequence)
     if (!hold && !runtime.captureFailure && runtime.binding.thread)
