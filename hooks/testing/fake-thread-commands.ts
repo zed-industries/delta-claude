@@ -530,6 +530,8 @@ export function fakeThreads(hostOn: On, options: {
     holdCheckoutMount: undefined as Promise<void> | undefined,
     /** After a `worktree mount` ends, Delta keeps syncing its directory until this resolves. */
     holdCheckoutRelease: undefined as Promise<void> | undefined,
+    /** The timeout each `worktree list` was given; the mock CLI doesn't enforce it. */
+    listTimeouts: [] as (number | undefined)[],
     /** Directories whose mount ended while Delta still syncs them, listed as mounted. */
     releasingCheckouts: new Set<string>(),
     statusProcesses: [] as { closed: boolean; emittedBytes: number }[],
@@ -1563,6 +1565,7 @@ export function fakeThreads(hostOn: On, options: {
       for (const path of removed) removeFile(path)
       return output('')
     }
+    if (parsed?.positionals[0] === 'worktree' && operation === 'list') fake.listTimeouts.push((e as any).init?.timeoutMs)
     const runHold = await fake.holdRun?.(parsed?.positionals[0] === 'worktree' && operation === 'create'
       ? 'worktree create' : operation)
     if (runHold) await runHold
