@@ -58,11 +58,11 @@ export const DELTA_USAGE = 'Usage: /delta share [<path> or <email>…] | /delta 
 /** `/delta-join` typed without its link. */
 export const JOIN_USAGE = 'Usage: /delta-join <link>. Paste the Delta link someone shared with you, such as /delta-join https://delta.dev/join/…, or a thread ID.'
 /** `/delta-org` typed without an action. */
-export const ORG_USAGE = 'Usage: /delta-org list (your teams), /delta-org current (the selected one), /delta-org switch <ID>, /delta-org invite <email>… (invite people to the selected one), or /delta-org manage (open the selected one on the dashboard).'
+export const ORG_USAGE = 'Usage: /delta-org list (your Delta organizations), /delta-org current (the selected one), /delta-org switch <ID>, /delta-org invite <email>… (invite people to the selected one), or /delta-org manage (open the selected one on the dashboard).'
 
 /** Add `/delta`, and a command of its own for each of its actions, to Claude's slash-command menu. */
 export async function registerCommands(host: Host) {
-  await host.command.register({ name: 'delta', description: 'Share, unshare, or join a Delta session, pause it, add or remove its checkouts, set up syncing, choose a team, or update Delta', argumentHint: 'share [<path> or <email>…] | unshare | pause | attach <path> | detach [<name-or-path>] | join <shared-link-or-thread> | setup | update | plugin-update | org list | org current | org switch <ID> | org manage' })
+  await host.command.register({ name: 'delta', description: 'Share, unshare, or join a Delta session, pause it, add or remove its checkouts, set up syncing, choose an organization, or update Delta', argumentHint: 'share [<path> or <email>…] | unshare | pause | attach <path> | detach [<name-or-path>] | join <shared-link-or-thread> | setup | update | plugin-update | org list | org current | org switch <ID> | org manage' })
   // Plugin commands cannot declare subcommands, so each `/delta` action is also its own command and
   // appears in the slash-command menu.
   await host.command.register({ name: 'delta-share', description: 'Delta: share this session, optionally attaching a checkout or inviting people by email', argumentHint: '[<path> or <email>…]' })
@@ -74,7 +74,7 @@ export async function registerCommands(host: Host) {
   await host.command.register({ name: 'delta-setup', description: 'Delta: choose which sessions in this repository sync to DeltaDB' })
   await host.command.register({ name: 'delta-update', description: 'Delta: update the installed Delta app and CLI' })
   await host.command.register({ name: 'delta-plugin-update', description: 'Delta: update this Claude Code plugin and apply it when supported', argumentHint: 'check | notifications on|off' })
-  await host.command.register({ name: 'delta-org', description: 'Delta: manage your team. /delta-org list, current, switch <ID>, invite <email>, or manage', argumentHint: 'list | current | switch <ID> | invite <email>… | manage' })
+  await host.command.register({ name: 'delta-org', description: 'Manage your Delta organization. /delta-org list, current, switch <ID>, invite <email>, or manage', argumentHint: 'list | current | switch <ID> | invite <email>… | manage' })
 }
 
 /**
@@ -98,8 +98,8 @@ export async function deltaMenu(host: Host, start: MenuStart, usage: string, for
 async function manageOrganization(host: Host): Promise<string> {
   let organization: Organization | undefined
   try { organization = (await listOrganizations(host)).find((known) => known.current) }
-  catch (error) { return `Delta couldn't read your current team (${errorText(error)}). Manage your teams here: ${DASHBOARD_URL}` }
-  if (!organization) return `Delta has no team selected. Manage your teams here: ${DASHBOARD_URL}`
+  catch (error) { return `Delta couldn't read your current organization (${errorText(error)}). Manage your organizations here: ${DASHBOARD_URL}` }
+  if (!organization) return `Delta has no organization selected. Manage your organizations here: ${DASHBOARD_URL}`
   const interactive = hasInteractiveSurface(await sessionSurfaces(host))
   return openMembersPage({ openLink: async (url) => interactive && setupEnv(host).openLink(url) }, organization)
 }
@@ -164,7 +164,7 @@ export async function runDeltaCommand(
     if (!emails.length) {
       // The current organization is known once anything has listed them; otherwise link the dashboard itself.
       const members = currentOrganizationId ? membersUrl(currentOrganizationId) : DASHBOARD_URL
-      return { text: `Usage: /delta-org invite <email> [<email>…]. Invites people to your current Delta team. To invite many people at once, use the dashboard: ${members}` }
+      return { text: `Usage: /delta-org invite <email> [<email>…]. Invites people to your current Delta organization. To invite many people at once, use the dashboard: ${members}` }
     }
     return orgCommand(host, { invite: emails })
   }

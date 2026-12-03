@@ -26,7 +26,7 @@ export type AudienceChoices = {
    * The organization's name, when the session can be shared with it. Undefined for a personal
    * organization, which has nobody to share with.
    */
-  team?: string
+  organization?: string
   /**
    * The session already syncs: it is on the server or handed to Delta's background uploader. It can
    * keep its audience through `/delta share`; changing it to private uses `/delta unshare`.
@@ -50,8 +50,8 @@ const CANCEL = 'Cancel'
  * `InteractionUnavailableError`.
  */
 export async function chooseShareAudience(interaction: Interaction, choices: AudienceChoices): Promise<AudienceAnswer> {
-  const team = choices.team === undefined ? undefined : `Share with ${choices.team}`
-  const options = [...team ? [team] : [], choices.synced ? KEEP : JUST_ME]
+  const shareWithOrganization = choices.organization === undefined ? undefined : `Share with ${choices.organization}`
+  const options = [...shareWithOrganization ? [shareWithOrganization] : [], choices.synced ? KEEP : JUST_ME]
   const scope = choices.neutral
     ? choices.attach
       ? `Delta will sync this conversation and the Git checkout at ${choices.attach}, including uncommitted changes.`
@@ -67,7 +67,7 @@ export async function chooseShareAudience(interaction: Interaction, choices: Aud
     { options: options.length < 2 ? [...options, CANCEL] : options, header: HEADER })
   // Desktop's Skip button answers with this sentinel rather than dismissing the question.
   if (answer === CANCEL || answer === '[No preference]') return { kind: 'none', reason: '' }
-  if (answer === team) return { kind: 'organization' }
+  if (answer === shareWithOrganization) return { kind: 'organization' }
   if (answer === JUST_ME) return { kind: 'private' }
   if (answer === KEEP) return { kind: 'unchanged' }
   const emails = emailsIn(answer)

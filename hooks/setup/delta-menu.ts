@@ -15,22 +15,22 @@ const UNSHARE = 'Make this session private'
 const JOIN = 'Join a shared session'
 const SETUP = 'Set up this repository'
 const MORE = 'More actions'
-const TEAM = 'Manage your team'
+const ORGANIZATION = 'Manage your organization'
 const UPDATES = 'Update Delta'
 const PLUGIN_UPDATE = 'Update Claude Code plugin'
 const APP_UPDATE = 'Update Delta app and CLI'
 const INVITE = 'Invite people'
-const LIST = 'List my teams'
-const MANAGE = 'Manage team in browser'
+const LIST = 'List my Delta organizations'
+const MANAGE = 'Manage organization in browser'
 const BACK = 'Back to the menu'
 const CANCEL = 'Cancel'
 
-/** Where the menu opens: its first question, or joining, team management, or updates. */
-export type MenuStart = 'menu' | 'join' | 'team' | 'more' | 'updates'
+/** Where the menu opens: its first question, or joining, organization management, or updates. */
+export type MenuStart = 'menu' | 'join' | 'organization' | 'more' | 'updates'
 
 /**
  * Ask which Delta action to run and answer it as a `/delta` action, such as `share` or `join <link>`.
- * Opened at `join` or `team`, going back leads to the full menu. Undefined when the person chose
+ * Opened at `join` or `organization`, going back leads to the full menu. Undefined when the person chose
  * nothing. Rejects with the interaction's `InteractionDismissedError` or `InteractionUnavailableError`.
  */
 export async function chooseDeltaAction(interaction: Interaction, start: MenuStart = 'menu'): Promise<string | undefined> {
@@ -38,7 +38,7 @@ export async function chooseDeltaAction(interaction: Interaction, start: MenuSta
     if (step === 'menu') {
       const answer = await interaction.ask('What would you like to do with Delta?', {
         options: [SHARE, JOIN, SETUP, MORE], header: HEADER,
-        descriptions: { [JOIN]: 'Needs the link someone shared with you', [MORE]: 'Make a thread private, manage your team, or update Delta' },
+        descriptions: { [JOIN]: 'Needs the link someone shared with you', [MORE]: 'Make a thread private, manage your Delta organization, or update Delta' },
       })
       if (answer === SHARE) return 'share'
       if (answer === SETUP) return 'setup'
@@ -49,12 +49,12 @@ export async function chooseDeltaAction(interaction: Interaction, start: MenuSta
     }
     if (step === 'more') {
       const answer = await interaction.ask('Which Delta action?', {
-        options: [UNSHARE, TEAM, UPDATES, BACK], header: HEADER,
+        options: [UNSHARE, ORGANIZATION, UPDATES, BACK], header: HEADER,
         descriptions: { [UNSHARE]: 'Keeps syncing; invited people retain access' },
       })
       if (answer === UNSHARE) return 'unshare'
       if (answer === BACK) continue
-      if (answer === TEAM) step = 'team'
+      if (answer === ORGANIZATION) step = 'organization'
       else if (answer === UPDATES) step = 'updates'
       else return undefined
     }
@@ -67,7 +67,7 @@ export async function chooseDeltaAction(interaction: Interaction, start: MenuSta
       if (answer === BACK) continue
       return undefined
     }
-    const chosen = step === 'join' ? await chooseThread(interaction) : await chooseTeamAction(interaction)
+    const chosen = step === 'join' ? await chooseThread(interaction) : await chooseOrganizationAction(interaction)
     if (chosen !== BACK) return chosen
   }
 }
@@ -83,16 +83,16 @@ async function chooseThread(interaction: Interaction): Promise<string | undefine
   return `join ${link}`
 }
 
-/** Ask what to do with the team: an `org` action, `BACK`, or undefined. */
-async function chooseTeamAction(interaction: Interaction): Promise<string | undefined> {
-  const answer = await interaction.ask('What would you like to do with your team?',
+/** Ask what to do with the organization: an `org` action, `BACK`, or undefined. */
+async function chooseOrganizationAction(interaction: Interaction): Promise<string | undefined> {
+  const answer = await interaction.ask('What would you like to do with your Delta organization?',
     { options: [INVITE, MANAGE, LIST, BACK], header: HEADER })
   if (answer === LIST) return 'org list'
   if (answer === MANAGE) return 'org manage'
   if (answer === BACK) return BACK
   if (answer !== INVITE) return undefined
   const invited = await interaction.ask(
-    `Who should join your team? Select ${TYPE_SOMETHING} and enter their email addresses, separated by commas.`,
+    `Who should join your Delta organization? Select ${TYPE_SOMETHING} and enter their email addresses, separated by commas.`,
     { options: [BACK, CANCEL], header: HEADER })
   if (invited === BACK) return BACK
   if (invited === CANCEL) return undefined

@@ -44,7 +44,7 @@ describe('startup and commands', () => {
     expect(await run('delta-setup', '')).toEqual(await run('delta', 'setup'))
     // Headless, a menu command missing its argument explains that command's own format.
     expect((await run('delta-join', '')).text).toContain('Usage: /delta-join <link>')
-    expect((await run('delta-org', '')).text).toContain('Usage: /delta-org list')
+    expect((await run('delta-org', '')).text).toContain('Usage: /delta-org list (your Delta organizations)')
     fake.surfaces = ['terminal']
     for (const [command, args] of [['delta-share', ''], ['delta', 'share']]) {
       const link = fake.waitForShareLink()
@@ -951,7 +951,7 @@ describe('sharing', () => {
     if (failure === 'record write') fake.failWrite = true
     else fake.failStoreSet = true
     expect(await fake.share($)).toContain('failed')
-    // Naming the team in the share's question reads the organization list; nothing else runs.
+    // Naming the organization in the share's question reads the organization list; nothing else runs.
     expect(fake.delta().filter((argv) => argv[2] !== 'org')).toEqual([])
     expect(fake.watches).toEqual([])
     expect(fake.binding()).toBeUndefined()

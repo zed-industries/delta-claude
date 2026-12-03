@@ -370,7 +370,7 @@ async function share(
     const organization = (binding.thread ? threadOrganization(binding) : undefined) ?? chosenOrganization ??
       (neutral ? undefined : await savedOrganization(host, root)) ?? (privateUpload ? currentOrganizationId : undefined)
     if (privateUpload && !organization)
-      throw new Error('Delta has no team to sync this session to; check /delta-org list')
+      throw new Error('Delta has no organization to sync this session to; check /delta-org list')
     // Creation is idempotent: for a thread that already exists, it only records the private upload.
     const created = await threadCreate(host, {
       externalId: session, organization: organization ? { id: organization, visibility: 'private' } : undefined, check,
@@ -807,11 +807,11 @@ async function chooseAudience(
   const organization = (binding ? threadOrganization(binding) : undefined) ?? chosenOrganization ??
     (place.neutral ? undefined : await savedOrganization(host, place.root)) ?? currentOrganizationId
   // A personal organization has nobody to share with, and a thread already shared with its organization stays shared.
-  const team = isPersonalOrganizationId(organization ?? '') || binding?.visibility === 'organization' ? undefined
-    : organizationName(organization) ?? 'your team'
+  const audienceOrganization = isPersonalOrganizationId(organization ?? '') || binding?.visibility === 'organization'
+    ? undefined : organizationName(organization) ?? 'your Delta organization'
   try {
     return await chooseShareAudience(claudeInteraction(host), {
-      team, synced: sessionSyncs(binding), neutral: place.neutral,
+      organization: audienceOrganization, synced: sessionSyncs(binding), neutral: place.neutral,
       attach: request.attach && (place.neutral || !samePath(place.root, request.attach)) ? request.attach : undefined,
     })
   } catch (error) {

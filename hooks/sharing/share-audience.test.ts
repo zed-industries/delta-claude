@@ -35,19 +35,19 @@ describe('share audience', () => {
   })
 
   test('each answer the question can get decides one audience, or none', async () => {
-    const team = 'Share with Zed'
+    const shareWithZed = 'Share with Zed'
     const justMe = 'Just me (sync privately)'
     const cases: { choices: AudienceChoices; answer?: string; result: unknown; offered: string[] }[] = [
-      { choices: { team: 'Zed', synced: false }, answer: team, result: { kind: 'organization' }, offered: [team, justMe] },
-      { choices: { team: 'Zed', synced: false }, answer: justMe, result: { kind: 'private' }, offered: [team, justMe] },
+      { choices: { organization: 'Zed', synced: false }, answer: shareWithZed, result: { kind: 'organization' }, offered: [shareWithZed, justMe] },
+      { choices: { organization: 'Zed', synced: false }, answer: justMe, result: { kind: 'private' }, offered: [shareWithZed, justMe] },
       // A synced session can widen its audience or keep it, never become private again.
-      { choices: { team: 'Zed', synced: true }, answer: 'Keep current sharing', result: { kind: 'unchanged' }, offered: [team, 'Keep current sharing'] },
-      // A personal organization has no team, so "just me" is paired with Cancel.
+      { choices: { organization: 'Zed', synced: true }, answer: 'Keep current sharing', result: { kind: 'unchanged' }, offered: [shareWithZed, 'Keep current sharing'] },
+      // Nobody else is in a personal organization, so "just me" is paired with Cancel.
       { choices: { synced: false }, answer: 'Cancel', result: { kind: 'none', reason: '' }, offered: [justMe, 'Cancel'] },
-      { choices: { team: 'Zed', synced: false }, answer: '[No preference]', result: { kind: 'none', reason: '' }, offered: [team, justMe] },
-      { choices: { team: 'Zed', synced: false }, answer: 'ada@example.com, bo@example.com',
-        result: { kind: 'invite', emails: ['ada@example.com', 'bo@example.com'] }, offered: [team, justMe] },
-      { choices: { team: 'Zed', synced: false }, answer: 'ada', result: { kind: 'none', reason: expect.stringContaining('No email addresses') }, offered: [team, justMe] },
+      { choices: { organization: 'Zed', synced: false }, answer: '[No preference]', result: { kind: 'none', reason: '' }, offered: [shareWithZed, justMe] },
+      { choices: { organization: 'Zed', synced: false }, answer: 'ada@example.com, bo@example.com',
+        result: { kind: 'invite', emails: ['ada@example.com', 'bo@example.com'] }, offered: [shareWithZed, justMe] },
+      { choices: { organization: 'Zed', synced: false }, answer: 'ada', result: { kind: 'none', reason: expect.stringContaining('No email addresses') }, offered: [shareWithZed, justMe] },
     ]
     for (const { choices, answer, result, offered } of cases)
       expect(await ask(choices, answer)).toMatchObject({ result, offered: [offered] })

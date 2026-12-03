@@ -108,8 +108,8 @@ Headless sessions never open a browser.
 
 ### Sharing
 
-`/delta-share` asks who should see the session: your team, just you, or people
-you name by email address. `/delta-share ada@example.com` invites them directly.
+`/delta-share` asks who should see the session: your Delta organization, just you,
+or people you name by email address. `/delta-share ada@example.com` invites them directly.
 `/delta-unshare` makes the current thread private without stopping sync. People
 invited explicitly retain access.
 
@@ -147,11 +147,11 @@ its own opens a menu of these actions.
 | `/delta-setup` | Choose this repository's team and which sessions sync |
 | `/delta-update` | Update the installed Delta app and CLI |
 | `/delta-plugin-update [check \| notifications on\|off]` | Update the Claude Code plugin and reload, check its version, or control update notifications |
-| `/delta-org list` | List your Delta teams |
-| `/delta-org current` | Show the selected team |
-| `/delta-org switch <ID>` | Select a different team |
-| `/delta-org invite <email>…` | Invite people to the selected team |
-| `/delta-org manage` | Open the selected team's members page on the dashboard |
+| `/delta-org list` | List your Delta organizations |
+| `/delta-org current` | Show the selected organization |
+| `/delta-org switch <ID>` | Select a different organization |
+| `/delta-org invite <email>…` | Invite people to the selected organization |
+| `/delta-org manage` | Open the selected organization's members page on the dashboard |
 
 Sharing and joining need an interactive Claude Code terminal or Desktop Code tab.
 In Desktop, `/delta-join` opens a new Code session in the thread's first worktree.

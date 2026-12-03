@@ -44,7 +44,7 @@ test('invalid organization syntax and CLI failures are returned without sharing'
   fake.organizationResult.exitCode = 1
   fake.organizationResult.stderr = 'organization is not a membership'
   expect(await $.command.run({ ...shareCommand, args: 'org switch --help' })).toEqual({
-    text: 'Delta team command failed: organization is not a membership',
+    text: 'Delta organization command failed: organization is not a membership',
   })
   expect(fake.commands).toEqual([['/selected/delta', 'org', 'switch', '--', '--help']])
   fake.organizationResult.exitCode = 0
@@ -52,18 +52,19 @@ test('invalid organization syntax and CLI failures are returned without sharing'
   fake.organizationResult.stdout = 'org_two\tSecond team\n'
   fake.organizationResult.isStdoutTruncated = true
   expect(await $.command.run({ ...shareCommand, args: 'org current' })).toEqual({
-    text: 'Delta team command failed: Delta team output was truncated; check the selection with /delta-org current.',
+    text: 'Delta organization command failed: Organization command output was truncated; check the selection with /delta-org current.',
   })
   expect(fake.exports).toBe(0)
   fake.expectClean()
 })
 
-test('bare /delta-org opens the selected team on the dashboard, and a headless session gets its link', async ($, on) => {
+test('bare /delta-org opens the selected organization on the dashboard, and a headless session gets its link', async ($, on) => {
   const fake = fakeThreads(on)
   fake.organizations = [{ id: 'org-1', name: 'Zed', current: false }, { id: 'org-2', name: 'Acme', current: true }]
   fake.answerQuestion = (question: any) => {
     const text = question.questions[0].question
-    if (text === 'What would you like to do with your team?') return { result: { answers: { [text]: 'Manage team in browser' } } }
+    if (text === 'What would you like to do with your Delta organization?')
+      return { result: { answers: { [text]: 'Manage organization in browser' } } }
   }
   await $.session.start(sessionStart)
   const run = (args: string) => $.command.run({ ...shareCommand, command: 'delta-org', args } as never)
@@ -71,7 +72,7 @@ test('bare /delta-org opens the selected team on the dashboard, and a headless s
   fake.surfaces = []
   expect(await run('manage')).toEqual({ text: "Manage Acme's members here: https://dashboard.zed.dev/org-2/members" })
   expect(fake.opened).toEqual(['https://dashboard.zed.dev/org-2/members'])
-  // Listing teams waits as long as any other Delta command, not the engine's shorter default.
+  // Listing organizations waits as long as any other Delta command, not the engine's shorter default.
   expect(fake.orgTimeouts.length).toBeGreaterThan(0)
   expect(fake.orgTimeouts.every((timeout) => timeout === 120_000)).toBe(true)
   fake.expectClean()

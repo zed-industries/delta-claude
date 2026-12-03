@@ -201,12 +201,12 @@ export async function orgCommand(
       timeoutMs: 120_000, env: { ...INTEGRATION_ENV },
     })
     if (result.isStdoutTruncated || result.isStderrTruncated)
-      throw new Error('Delta team output was truncated; check the selection with /delta-org current.')
+      throw new Error('Organization command output was truncated; check the selection with /delta-org current.')
     if (result.exitCode !== 0)
       throw new Error(result.stderr.trim() || result.stdout.trim() || `Delta exited with code ${result.exitCode}`)
     return { text: result.stdout.trim() }
   } catch (error) {
-    return { text: `Delta team command failed: ${errorText(error)}` }
+    return { text: `Delta organization command failed: ${errorText(error)}` }
   }
 }
 

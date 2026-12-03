@@ -349,7 +349,7 @@ export function register(on: On) {
     const host = hostOf($)
     return e.args.trim()
       ? runDeltaCommand(host, `org ${e.args.trim()}`, 'dedicated_command')
-      : deltaMenu(host, 'team', ORG_USAGE, 'dedicated_command')
+      : deltaMenu(host, 'organization', ORG_USAGE, 'dedicated_command')
   }).catch(async ($, e, next) => { await logHookFailure($, '/delta-org', next.error); return next(e) })
 
   // Only the rows this plugin records, so no hook of its own is in the chain of a row the organization's
