@@ -221,6 +221,7 @@ claude plugin validate .claude-plugin/plugin.json
 claude plugin test .
 npx --yes --package typescript@7.0.2 tsc -p . --verbatimModuleSyntax
 python3 scripts/check-cli-setup.py
+python3 scripts/check-process-timeout.py
 ```
 
 On macOS, Linux, or WSL, exercise the real plugin install, update and

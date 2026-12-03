@@ -43,7 +43,7 @@ import { type AudienceAnswer, chooseShareAudience, type ShareAudience } from './
 import { snapshotMessages } from '../recording/snapshot'
 import { children, deliverChild, forgetSubagents, recordsChildren } from '../subagents/subagents'
 import { digest, errorText } from '../core/text'
-import { validateThreadFrontier } from '../cli/thread-commands'
+import { classifyCommandFailure, validateThreadFrontier } from '../cli/thread-commands'
 import { adoptExistingChildren, releaseThreadMounts, restoreChildren } from '../subagents/thread-runs'
 import { startConversation, stopConversation, stopWatching } from '../watch/watch'
 
@@ -708,6 +708,8 @@ export function shareFailureText(error: unknown, retry: string): string {
   if (error instanceof ShareRefusalError) return `Delta didn't share this session: ${error.message}.`
   // The message alone, without the error's class name or a second full stop after its own.
   const reason = (errorText(error)).replace(/[.\s]+$/, '')
+  if (classifyCommandFailure(error) === 'transient')
+    return `Delta sharing failed: ${reason}. Retry ${retry} once Delta responds; saved records retain their sequence.`
   return `Delta sharing failed: ${reason}. Fix the issue and retry ${retry}; saved records retain their sequence.`
 }
 

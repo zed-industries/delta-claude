@@ -25,7 +25,7 @@ import { threadInvitationsFrom } from '../sharing/share-audience'
 import { errorText } from '../core/text'
 import {
   contractRefusal, ContractRefusalError, contractVersion, DeltaCommandError, escapeSettingsFilenames, type ForkedThread,
-  isHostPolicyRefusal, type MountedThread, parseThreadContract, parseThreadFork, parseThreadMount, parseThreadStatus,
+  isHostPolicyRefusal, isProcessTimeout, type MountedThread, parseThreadContract, parseThreadFork, parseThreadMount, parseThreadStatus,
   parseWatchEvent, PRODUCER_NAME, type ThreadContract, type WatchEvent,
 } from './thread-commands'
 
@@ -158,6 +158,7 @@ async function command(host: Host, args: string[], name: string, options: {
   try {
     result = await runJson(host, args, { ...options, timeoutMs: options.timeoutMs ?? 120_000 })
   } catch (error) {
+    if (error instanceof DeltaCommandError && error.code === 'timeout') throw new DeltaCommandError('timeout', `${name}: ${error.message}`)
     throw new Error(`${name}: cannot run Delta CLI (${errorText(error)}). Install the matching new Delta CLI and app, and put delta on PATH.`)
   }
   return checkResult(result, name)
@@ -173,9 +174,16 @@ async function runJson(host: Host, args: string[], options: {
   const { timeoutMs, stdin, env, check } = options
   const executable = await resolveCli(host)
   if (check) await check()
-  return host.process.run([executable, '--json', ...args], {
-    ...stdin !== undefined ? { stdin } : {}, timeoutMs, env: { ...env, ...INTEGRATION_ENV },
-  })
+  try {
+    return await host.process.run([executable, '--json', ...args], {
+      ...stdin !== undefined ? { stdin } : {}, timeoutMs, env: { ...env, ...INTEGRATION_ENV },
+    })
+  } catch (error) {
+    // The CLI ran, but Delta didn't answer, as while it starts or reconnects after an update.
+    if (isProcessTimeout(errorText(error)))
+      throw new DeltaCommandError('timeout', `Delta didn't answer within ${timeoutMs / 1000} seconds; it may still be starting or reconnecting`)
+    throw error
+  }
 }
 
 /**

@@ -23,7 +23,14 @@ export type ThreadState = {
     status: 'available'
     items: {
       reference: string
-      checkouts: { directory: string; state: 'attached' | 'inactive' | 'detached' | 'missing'; active?: boolean }[]
+      checkouts: {
+        directory: string; state: 'attached' | 'inactive' | 'detached' | 'missing'; active?: boolean
+        /**
+         * Who records the directory: this `thread`, only `standalone` mounts of the existing checkout (as
+         * `worktree mount --existing-checkout` makes), or an `other` owner such as another thread.
+         */
+        owner?: 'thread' | 'standalone' | 'other'
+      }[]
     }[]
   } | { status: 'unavailable'; error: StatusError }
   producer: {
@@ -270,6 +277,15 @@ export function isHostPolicyRefusal(message: string): boolean {
 }
 
 /**
+ * Whether a `process.run` rejection is Claude Code killing the command at its `timeoutMs`, rather than
+ * a command that could not start. Claude Code gives both the same error with no code, only a message,
+ * so this reads the message; a reworded release reads as a command that could not start.
+ */
+export function isProcessTimeout(message: string): boolean {
+  return /aborted: still running after \d+ms/.test(message)
+}
+
+/**
  * Decode one `thread watch` line. Unknown event types decode to undefined so a newer CLI can add
  * events; a known event with a malformed shape is an error.
  */
@@ -428,7 +444,8 @@ function validWorktrees(value: unknown): boolean {
     isJsonObject(worktree) && isNonEmptyString(worktree.reference) && Array.isArray(worktree.checkouts) &&
     worktree.checkouts.every((checkout) => isJsonObject(checkout) && isNonEmptyString(checkout.directory) &&
       isOneOf(checkout.state, ['attached', 'inactive', 'detached', 'missing']) &&
-      (checkout.active === undefined || typeof checkout.active === 'boolean')))
+      (checkout.active === undefined || typeof checkout.active === 'boolean') &&
+      (checkout.owner === undefined || isOneOf(checkout.owner, ['thread', 'standalone', 'other']))))
 }
 
 /** The failure a status's checkout inspection reported, decoded like any envelope's, with its retry verdict. */
@@ -526,10 +543,14 @@ export function contractVersion(range: ThreadContract): number {
 export class CheckoutUnavailableError extends Error {
   /**
    * `summary` is the message without the folder's path, for a single line of the band. `syncStopped`
-   * says Delta still records the checkout in this thread and only its synchronization is not running,
-   * which mounting it again can fix.
+   * says no other owner holds the checkout and only its synchronization is not running, which mounting
+   * it again fixes; the plugin does that itself, so the message says it is waiting rather than what to run.
+   * `conflict` is what to report instead when Delta did not say who holds the checkout and mounting it
+   * again did not make Delta sync it: then another thread does.
    */
-  constructor(message: string, readonly summary: string, readonly syncStopped = false) { super(message) }
+  constructor(
+    message: string, readonly summary: string, readonly syncStopped = false, readonly conflict?: CheckoutUnavailableError,
+  ) { super(message) }
 }
 
 /**
@@ -551,10 +572,10 @@ export function validateThreadCheckout(
   // A session shared from outside a checkout has none of its own; the checkouts added to it don't stop it.
   if (directory === undefined && binding.neutralDirectory !== undefined) return undefined
   // A session this plugin created itself never publishes with /delta-share; its next prompt asks Delta again.
-  const unavailable = (problem: (folder: string) => string, action: string, syncStopped = false) => {
+  const unavailable = (problem: (folder: string) => string, action: string) => {
     const advice = binding.autoUpload ? 'Delta checks again on your next prompt' : action
     const sentence = (folder: string) => { const text = problem(folder); return `${text[0]!.toUpperCase()}${text.slice(1)}. ${advice}` }
-    return new CheckoutUnavailableError(sentence(directory ?? 'this folder'), sentence('this folder'), syncStopped)
+    return new CheckoutUnavailableError(sentence(directory ?? 'this folder'), sentence('this folder'))
   }
 
   if (directory === undefined || reference === undefined)
@@ -579,9 +600,16 @@ export function validateThreadCheckout(
 
   if (recorded.some((checkout) => checkout.state === 'missing'))
     throw unavailable((folder) => `${folder} no longer exists`, 'Restore it, or run /delta-share from the folder you work in now')
-  if (recorded.some((checkout) => checkout.state === 'detached'))
-    throw unavailable((folder) => `${folder} is attached to a different Delta thread`, 'Run /delta-share to attach it to this one')
-  throw unavailable((folder) => `Delta is no longer syncing ${folder}`, 'Run /delta-share to sync it again', true)
+  // The plugin's own `worktree mount --existing-checkout` is a standalone owner, so Delta reports this
+  // session's checkout detached even while it syncs. Only an owner Delta names as another one is a conflict.
+  const conflict = unavailable((folder) => `${folder} is attached to a different Delta thread`, 'Run /delta-share to attach it to this one')
+  if (recorded.some((checkout) => checkout.state === 'detached' && checkout.owner === 'other')) throw conflict
+  // A Delta build that does not name owners leaves a stopped mount and another thread's checkout
+  // looking the same, so mounting it again tells them apart.
+  const unowned = recorded.some((checkout) => checkout.state === 'detached' && checkout.owner === undefined)
+  throw new CheckoutUnavailableError(
+    `Delta is no longer syncing ${directory}. Waiting for Delta to sync it again`,
+    'Delta is no longer syncing this folder. Waiting for Delta to sync it again', true, unowned ? conflict : undefined)
 }
 
 /** One worktree of a joined thread, as `thread mount` placed it on this machine. */

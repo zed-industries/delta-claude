@@ -9,7 +9,10 @@ import {
 import { reconnectDelay } from '../cli/command-outcomes'
 import { conversationText, RemoteView } from './conversation'
 import { sessionLedger } from './ledger'
-import { drain, loseExecution, observeTurn, pauseForCheckout, recordsOffline, scheduleOutboxCleanup } from '../recording/delivery'
+import {
+  announceInterrupted, announceResumed, drain, loseExecution, observeTurn, pauseForCheckout, recordsOffline,
+  scheduleOutboxCleanup,
+} from '../recording/delivery'
 import { threadStatus, threadWatch, watchEvents } from '../cli/delta-cli'
 import { refreshMounts } from '../sharing/join'
 import { PresenceTracker } from './presence'
@@ -345,6 +348,7 @@ async function consumeConversation(
       goLive(host)
       resumeCheckout(stateFor(session), 'watcher')
       readiness.resolve(ready!)
+      void announceResumed(host, stateFor(session)).catch((error) => report(host, error))
       void drain(host, session).catch((error) => {
         if (ownsConnection()) return report(host, error)
       })
@@ -379,6 +383,9 @@ async function consumeConversation(
         })
         if (!ownsConnection()) return
         inspected = true
+        // The checkout passed this inspection, so a pause taken for it ends here: nothing else checks it
+        // again until a prompt, and delivery waits while it lasts.
+        if (!stateFor(session).binding?.joined) resumeCheckout(stateFor(session), 'checkout')
         participate()
         followUpload(host, session)
       } catch (error) {
@@ -503,10 +510,10 @@ async function consumeConversation(
     if (ended - started >= MAX_RECONNECT_DELAY) attempts = 0
     const delay = reconnectDelay(attempts)
     attempts++
-    // The transcript says why once; the band waits out a brief drop before showing it.
+    // The transcript says once that syncing was interrupted; the band waits out a brief drop before showing it.
     const interruption = `Connection interrupted: ${errorText(failure)} Retrying in ${delay / 1000}s.`
     retrying(host, interruption)
-    if (attempts === 1 && !checkoutUnavailable) await host.ui.log(interruption, { to: 'transcript' })
+    if (!checkoutUnavailable) await announceInterrupted(host, stateFor(session), interruption)
     if (!ownsObserver()) return
     try { await host.clock.sleep(delay, { signal }) }
     catch (error) { if (!signal.aborted) throw error }

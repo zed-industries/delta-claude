@@ -62,7 +62,8 @@ export type BandView = {
   mark: StatusSegment
   /**
    * The name beside the mark, which says `Syncing` while the session is captured, `Paused` while its
-   * sharing is paused. It never gives way.
+   * sharing is paused, and `Reconnecting` while it waits out a dropped watch or stopped checkout sync.
+   * It never gives way.
    */
   label: StatusSegment[]
   /**
@@ -350,7 +351,7 @@ export function renderBand(state: StatusState, layout: { columns: number; termin
       // Another failure may leave records still going out, so only a pause says the session stopped.
       : state.recording && state.deliveryPause ? [{ text: ' · ', dim: true }, { text: 'Paused' }]
       : layout.terminal && failure && layout.rows === 1 ? [{ text: ' · Error' }]
-      : layout.terminal && !failure && state.reconnecting ? [{ text: ' · Offline' }]
+      : !failure && state.reconnecting ? [{ text: ' · ', dim: true }, { text: 'Reconnecting' }]
       : state.recording && !failure ? [{ text: ' · ', dim: true }, { text: 'Syncing' }]
       : state.recording ? []
       : state.notSyncing ? [{ text: ' · ', dim: true }, { text: state.notSyncing.text }, { text: `  ${state.notSyncing.hint}`, dim: true }]
