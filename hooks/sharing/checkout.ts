@@ -29,6 +29,11 @@ import { startParticipation } from './join'
 const RELEASE_BUDGET_MS = 6_000
 /** How often a checkout whose mount ended is checked for Delta's release. */
 const RELEASE_POLL_MS = 100
+/**
+ * How long one of those checks may take. It is its own allowance rather than what is left of
+ * `RELEASE_BUDGET_MS`, so a slow `worktree list` late in the budget can still see the release.
+ */
+const RELEASE_CHECK_TIMEOUT_MS = 5_000
 /** How long a move into or out of a worktree waits for the new checkout's mount; see `mountWithin`. */
 const MOUNT_BUDGET_MS = 10_000
 
@@ -408,14 +413,16 @@ export function managedCheckoutRefusal(error: unknown, root: string): unknown {
   return new Error(`${root} is a checkout Delta manages for another thread, so it can't be shared as this one. Run /delta-join with that thread's link to work there (${error.message})`)
 }
 
-/** Wait until Delta no longer syncs `directory`, within `RELEASE_BUDGET_MS`. */
+/**
+ * Wait until Delta no longer syncs `directory`, checking until `RELEASE_BUDGET_MS` has passed and
+ * once more after it.
+ */
 export async function awaitCheckoutReleased(host: Host, directory: string) {
   const deadline = await host.clock.now() + RELEASE_BUDGET_MS
-  while (true) {
+  while (await checkoutSyncing(host, directory, RELEASE_CHECK_TIMEOUT_MS)) {
     const remaining = deadline - await host.clock.now()
     if (remaining <= 0)
       throw new Error(`Delta was still syncing ${directory} ${RELEASE_BUDGET_MS / 1000} seconds after its mount ended`)
-    if (!await checkoutSyncing(host, directory, remaining)) return
     await host.clock.sleep(Math.min(RELEASE_POLL_MS, remaining))
   }
 }

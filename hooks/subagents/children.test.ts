@@ -226,6 +226,45 @@ describe('subagents', () => {
     fake.expectClean()
   })
 
+  test("a slow check late in the wait still sees Delta stop syncing a subagent's worktree", async ($, on) => {
+    const fake = await sharedSession($, on)
+    await mainTurn($, 'main')
+    const agentId = await spawn($)
+    const worktree = `${CHECKOUT}/.claude/worktrees/own-${agentId}`
+    fake.cwd = worktree
+    let release = () => {}
+    fake.holdCheckoutRelease = new Promise((resolve) => { release = resolve })
+    await $.session.append(childPrompt(agentId))
+    await $.turn.start({ ...turnStart('held-turn', 'Inspect the parser'), agentId } as never)
+    let ended = false
+    const ending = $.turn.complete({ ...turnComplete('held-turn'), agentId } as never).then(() => { ended = true })
+    await fake.settleUntil(() => fake.releasingCheckouts.has(worktree))
+    // From here each check of the worktree answers only when the test lets it, as a slow Delta would.
+    const checks: (() => void)[] = []
+    fake.holdRun = (operation) => operation === 'list'
+      ? new Promise<void>((resolve) => { checks.push(resolve) })
+      : undefined
+    while (!checks.length) await fake.advance(100)
+    const slow = fake.listTimeouts.length - 1
+    // This check takes most of the wait and finds the worktree still synced.
+    await fake.advance(5_500)
+    checks.shift()!()
+    while (!checks.length) await fake.advance(100)
+    // The next one starts with half a second of the wait left, but may take as long as the first, and
+    // Delta lets go while it runs.
+    expect(fake.listTimeouts).toHaveLength(slow + 2)
+    expect(fake.listTimeouts[slow + 1]).toBe(fake.listTimeouts[slow])
+    release()
+    await fake.advance(2_000)
+    checks.shift()!()
+    await ending
+    expect(ended).toBe(true)
+    expect(fake.debugLogs.filter((log) => log.includes(agentId))).toEqual([])
+    fake.holdRun = undefined
+    fake.cwd = CHECKOUT
+    fake.expectClean()
+  })
+
   test("a nested subagent's thread is under its parent subagent's, which prompts it, and shares that parent's checkout", async ($, on) => {
     const fake = await sharedSession($, on)
     await mainTurn($, 'main')
