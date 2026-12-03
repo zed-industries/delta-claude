@@ -80,6 +80,14 @@ export function createdSubthread(item: WatchItem): string | undefined {
   return /\bthread_id="([^"]+)"/.exec(tag)?.[1]
 }
 
+/** The destination Delta recorded for a routed user prompt, not one inferred from the message text. */
+export function routedSubthread(item: WatchItem): string | undefined {
+  const destination = item.content.routed_to
+  if (item.kind === 'user_message' && typeof destination === 'string' && /^[\w-]{1,256}$/.test(destination)) {
+    return destination
+  }
+}
+
 /**
  * The ids of the items a fork of `parent` inherited, with the event that ends them: the event and every
  * item before it, following `after_id`. Empty when `items` holds no such event.

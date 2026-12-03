@@ -3365,6 +3365,26 @@ describe('the watch', () => {
 })
 
 describe('remote activity', () => {
+  test('a routed prompt opens only the child named by Delta', async ($, on) => {
+    const fake = fakeThreads(on)
+    const text = 'Try a different approach\nRoute to fork: Same title'
+    const routed = remoteItem(text, { id: 'routed', content: { text, routed_to: 'routed-child' } })
+    const legacy = remoteItem(text, { id: 'legacy' })
+    for (const item of [routed, legacy]) fake.server.items.set(item.id, item)
+    await $.session.start(sessionStart)
+    await fake.share($)
+    await drawReady($, fake)
+    const button = { key: 'delta-open-subthread' }
+    const legacyRow = await $.ui.mount({ ...commandOutput('show legacy', '.'), plugin: 'delta' })
+    expect(await legacyRow.find(button)).toBeUndefined()
+    const routedRow = await $.ui.mount({ ...commandOutput('show routed', '.'), plugin: 'delta' })
+    expect(await routedRow.find({ ...button, text: 'Open' })).toBeDefined()
+    const requestedChild = () => fake.commands.some((argv) => argv.includes('status') && argv.includes('routed-child'))
+    expect(requestedChild()).toBe(false)
+    await routedRow.press(button)
+    await fake.settleUntil(requestedChild)
+  })
+
   test('land activity draws from snapshots and live updates without starting a turn or echoing to Delta', async ($, on) => {
     const fake = fakeThreads(on)
     const createdText = 'Land changes: \n<subthread-event kind="land" event="created" note="Informational, not a task.">\n</subthread-event>'

@@ -6,7 +6,7 @@
 import { authorColor } from '../band/band'
 import {
   addRows, commentAction, commentAuthor, commentDisplay, commentMarkdown, commentQuote, createdSubthread, eventText, isDrawnItem, isEventItem,
-  isThoughtItem, itemAuthor, itemDisplay, itemMarkdown, keyedComment, type PendingRow, personParagraphs,
+  isThoughtItem, itemAuthor, itemDisplay, itemMarkdown, keyedComment, type PendingRow, personParagraphs, routedSubthread,
 } from './conversation'
 import { DrawQueue, EMPTY_ROW_TEXT, shownItemId } from './row-delivery'
 import { addMissingRows, openRowsLog, type ShownRow, ShownRows } from './shown-rows'
@@ -323,17 +323,20 @@ export async function drawRow(
   </Text>
   // An item with nothing left to draw, such as an agent message that only held a comment reply.
   if (!isDrawnItem(item)) return <Box />
+  const subthread = createdSubthread(item) ?? routedSubthread(item)
+  const openButton = subthread
+    ? <Button key="delta-open-subthread" plain {...e.surface === 'terminal' ? {} : { dimColor: true }}
+      label="Open"
+      onPress={() => { void openSubthread(host, subthread).catch((error) => report(host, error)) }} />
+    : null
   if (isEventItem(item)) {
-    const subthread = createdSubthread(item)
     return <Box flexDirection="column">
       <Text dimColor>Delta activity</Text>
-      {subthread
+      {openButton
         // The one-line notice, then a plain control set off by two spaces, as the band draws its own.
         ? <Box key="delta-event" flexDirection="row">
           <Text>{`${personParagraphs(eventText(item)).join(' ')}  `}</Text>
-          <Button key="delta-open-subthread" plain {...e.surface === 'terminal' ? {} : { dimColor: true }}
-            label="Open"
-            onPress={() => { void openSubthread(host, subthread).catch((error) => report(host, error)) }} />
+          {openButton}
         </Box>
         : <Markdown key="delta-event" text={itemMarkdown(item, view.thread)} />}
     </Box>
@@ -359,5 +362,6 @@ export async function drawRow(
       <Text dimColor>{agent ? '(agent)' : '(person)'}</Text>
     </Box>
     <Markdown key="delta-message" text={itemMarkdown(item, view.thread)} />
+    {openButton}
   </Box>
 }
