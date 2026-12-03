@@ -2,7 +2,7 @@ import { describe, expect, test, tier } from 'claude-code/testing'
 import { cliFixture } from '../testing/cli-fixtures'
 import {
   appendFailure, CheckoutUnavailableError, classifyCommandFailure, contractRefusal, contractVersion, DeltaCommandError,
-  escapeSettingsFilenames, isHostPolicyRefusal, JoinNotReadyError, parseAppendReceipt, parseThreadContract, parseThreadFork, parseThreadMount,
+  escapeSettingsFilenames, isHostPolicyRefusal, isProcessTimeout, JoinNotReadyError, parseAppendReceipt, parseThreadContract, parseThreadFork, parseThreadMount,
   parseThreadStatus, parseWatchEvent, permanentFailureAdvice, type ThreadReady, type ThreadStatus, validateJoinedMounts,
   validateThreadCheckout, validateThreadFrontier,
 } from './thread-commands'
@@ -159,19 +159,25 @@ describe('thread watch', () => {
     }
     const cases: [unknown, string][] = [
       [problem([{ directory: '/repo', state: 'missing', active: false }]), '/repo no longer exists. Restore it, or run /delta-share from the folder you work in now'],
-      [problem([{ directory: '/repo', state: 'inactive', active: false }]), 'Delta is no longer syncing /repo. Run /delta-share to sync it again'],
-      [problem([{ directory: '/repo', state: 'attached', active: false }]), 'Delta is no longer syncing /repo. Run /delta-share to sync it again'],
-      [problem([{ directory: '/repo', state: 'detached', active: false }]), '/repo is attached to a different Delta thread. Run /delta-share to attach it to this one'],
+      [problem([{ directory: '/repo', state: 'inactive', active: false }]), 'Delta is no longer syncing /repo. Waiting for Delta to sync it again'],
+      [problem([{ directory: '/repo', state: 'attached', active: false }]), 'Delta is no longer syncing /repo. Waiting for Delta to sync it again'],
+      // The plugin's own mount is a standalone owner, so a stopped one reads as detached and inactive.
+      [problem([{ directory: '/repo', state: 'detached', active: false }]), 'Delta is no longer syncing /repo. Waiting for Delta to sync it again'],
+      [problem([{ directory: '/repo', state: 'detached', active: false, owner: 'standalone' }]), 'Delta is no longer syncing /repo. Waiting for Delta to sync it again'],
+      [problem([{ directory: '/repo', state: 'detached', active: false, owner: 'other' }]), '/repo is attached to a different Delta thread. Run /delta-share to attach it to this one'],
       [problem([{ directory: '/repo', state: 'attached' }], 'other#t=0'), 'Delta now tracks /repo as a different worktree than the one this session attached. Run /delta-share to attach the current one'],
       [problem([{ directory: '/elsewhere', state: 'attached' }]), 'Delta has no record of /repo in this thread. Run /delta-share to attach it again'],
       [problem([{ directory: '/repo', state: 'attached' }, { directory: '/repo', state: 'attached' }]), 'Delta has several records of /repo in this thread. This is unexpected; please report it to the Delta team'],
       // A session the plugin created itself is never told to publish with /delta-share.
-      [problem([{ directory: '/repo', state: 'inactive', active: false }], undefined, { autoUpload: {} }), 'Delta is no longer syncing /repo. Delta checks again on your next prompt'],
+      [problem([{ directory: '/repo', state: 'missing', active: false }], undefined, { autoUpload: {} }), '/repo no longer exists. Delta checks again on your next prompt'],
+      [problem([{ directory: '/repo', state: 'inactive', active: false }], undefined, { autoUpload: {} }), 'Delta is no longer syncing /repo. Waiting for Delta to sync it again'],
     ]
     for (const [error, message] of cases) {
       expect(error).toBeInstanceOf(CheckoutUnavailableError)
       expect((error as Error).message).toBe(message)
       expect((error as CheckoutUnavailableError).summary).toBe(message.replace('/repo', 'this folder').replace(/^t/, 'T'))
+      // Only a stopped sync is something mounting the checkout again fixes.
+      expect((error as CheckoutUnavailableError).syncStopped).toBe(message.startsWith('Delta is no longer syncing'))
     }
   })
 
@@ -191,7 +197,18 @@ describe('thread watch', () => {
     expect(validateThreadCheckout(state({ state: 'attached' }), { checkout: directory, checkoutReference: mount.reference }))
       .toEqual({ directory: reported, reference: mount.reference })
     expect(() => validateThreadCheckout(state(), { checkout: directory })).toThrow()
-    expect(() => validateThreadCheckout(state({ active: false }), { checkout: directory, checkoutReference: mount.reference })).toThrow('different Delta thread')
+    expect(() => validateThreadCheckout(state({ active: false }), { checkout: directory, checkoutReference: mount.reference })).toThrow('no longer syncing')
+    expect(() => validateThreadCheckout(state({ active: false, owner: 'other' }), { checkout: directory, checkoutReference: mount.reference })).toThrow('different Delta thread')
+    // Without an owner, a stopped checkout is mounted again first; the conflict is what to say if that fails.
+    const stoppedWith = (patch: object) => {
+      try { validateThreadCheckout(state({ active: false, ...patch }), { checkout: directory, checkoutReference: mount.reference }) }
+      catch (error) { return error as CheckoutUnavailableError }
+      throw new Error('expected a stopped checkout')
+    }
+    expect(stoppedWith({ state: 'detached' }).syncStopped).toBe(true)
+    expect(stoppedWith({ state: 'detached' }).conflict?.message).toContain('different Delta thread')
+    expect(stoppedWith({ state: 'detached', owner: 'standalone' }).conflict).toBeUndefined()
+    expect(stoppedWith({ state: 'inactive' }).conflict).toBeUndefined()
     expect(() => validateJoinedMounts(state(), [{ ...mount, reference: 'other' }])).toThrow(JoinNotReadyError)
     for (const patch of [{ active: false }, { state: 'missing' }, { directory: `${reported}-other` }])
       expect(() => validateJoinedMounts(state(patch), [mount])).toThrow(JoinNotReadyError)
@@ -406,6 +423,13 @@ describe('host process refusal', () => {
     expect(isHostPolicyRefusal(startFailure)).toBe(false)
     expect(classifyCommandFailure(new DeltaCommandError('process_refused', refusal))).toBe('permanent')
     expect(classifyCommandFailure(new DeltaCommandError('process_failed', startFailure))).toBe('transient')
+  })
+
+  test('a command killed at its timeout is told apart from one that cannot start only by its message', () => {
+    // What Claude Code 2.1.335 rejects with: the same error, no code, for both.
+    expect(isProcessTimeout('delta: $.process.run(delta) aborted: still running after 120000ms')).toBe(true)
+    expect(isProcessTimeout('delta: $.process.run(delta) failed to start: ENOENT: no such file or directory')).toBe(false)
+    expect(isProcessTimeout('delta: $.process.run(delta) aborted')).toBe(false)
   })
 
   test('paused advice names what to do about a refusal and about a broken CLI', () => {

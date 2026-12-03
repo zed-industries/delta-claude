@@ -3,7 +3,7 @@
  * the session's thread, and the `worktree mount` that keeps it synchronized while the session runs,
  * restored when the session resumes, and moved to a worktree Claude makes with EnterWorktree and back.
  */
-import { finishProgress, setProgress, threadOrganization } from '../band/band'
+import { clearProgress, finishProgress, setProgress, threadOrganization } from '../band/band'
 import {
   checkoutSyncing, hasWorktreeMount, requireContract, stopWorktreeMount, threadStatus, worktreeAttach, worktreeCreate,
   worktreeDetach, worktreeList, worktreeMount,
@@ -337,14 +337,16 @@ export function checkoutNeedsMount(session: string, binding: Binding): boolean {
  * imports the edits they make. Delta waits for a connection before mounting a shared checkout, so
  * holding prompts for the mount would hold them for as long as the session is offline. A refusal
  * Delta marks permanent is reported once and not retried: another attempt would get the same answer.
+ * A `quiet` restore, which reconnects after Delta stopped syncing, shows only a failure: the band
+ * already says it is reconnecting.
  */
-export function beginRestoreCheckout(host: Host, session: string) {
+export function beginRestoreCheckout(host: Host, session: string, { quiet = false } = {}) {
   const runtime = stateFor(session)
   if (runtime.restoring || runtime.restoringCheckout || runtime.checkoutRefusal) return
   const background = recordsOffline(session, runtime.binding)
   if (background) runtime.restoringCheckout = true
   else runtime.restoring = true
-  setProgress(host, 'Restoring this checkout’s synchronization…', 'active')
+  if (!quiet) setProgress(host, 'Restoring this checkout’s synchronization…', 'active')
   // /delta pause ends a restore still running, and stops a mount that comes up after it.
   const owns = () => activation.session === session && sessions.get(session) === runtime && !runtime.binding?.stopped
   host.clock.after(0, async () => {
@@ -359,6 +361,7 @@ export function beginRestoreCheckout(host: Host, session: string) {
       }
       await mountCheckout(host, binding, check)
       mounted = true
+      if (runtime.pauses.has('checkout')) runtime.unownedRemount = 'mounted'
       await restoreAdditionalCheckouts(host, binding, check)
       if (!owns()) return
       runtime.joinFailure = undefined
@@ -370,7 +373,10 @@ export function beginRestoreCheckout(host: Host, session: string) {
         }
       }
       if (!owns()) return
-      finishProgress(host, 'Restored checkout synchronization', 'done')
+      // A quiet restore clears the failure an earlier attempt left on the band.
+      if (!quiet) finishProgress(host, 'Restored checkout synchronization', 'done')
+      else if (runtime.restoreFailure) clearProgress(host)
+      runtime.restoreFailure = undefined
       await finishRestoredActivation(host, session, binding, owns)
     } catch (error) {
       if (!owns()) return
@@ -384,12 +390,14 @@ export function beginRestoreCheckout(host: Host, session: string) {
       const text = permanent
         ? `Delta couldn't restore this checkout's synchronization and won't retry it in this session: ${reason}. Prompts still record locally.${pauseSessionHint(runtime.binding)}`
         : background
-        ? `Delta couldn't restore this checkout's synchronization: ${errorText(error)}. Prompts still record locally, and the next one retries.`
+        ? `Delta couldn't restore this checkout's synchronization: ${errorText(error)}. Prompts still record locally, and Delta retries when it reconnects or on your next prompt.`
         : `Delta couldn't restore this checkout: ${errorText(error)}. Retry ${recoveryCommand(runtime.binding)}; the prompt was not submitted.${pauseSessionHint(runtime.binding)}`
       if (permanent) runtime.checkoutRefusal = text
       if (!background) runtime.joinFailure = text
       setProgress(host, text, 'error')
-      await host.ui.log(text, { to: 'transcript' })
+      const repeated = background && text === runtime.restoreFailure
+      if (background) runtime.restoreFailure = text
+      if (!repeated) await host.ui.log(text, { to: 'transcript' })
     } finally {
       if (background) runtime.restoringCheckout = undefined
       else runtime.restoring = undefined

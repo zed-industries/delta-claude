@@ -273,6 +273,22 @@ export type SessionState = {
   /** A saved checkout's mount is being restored while prompts proceed and record locally. */
   restoringCheckout?: true
   /**
+   * The last failure a background checkout restore reported in the transcript, cleared when one
+   * succeeds. The watcher retries the restore on each reconnect, and the same failure is said once.
+   */
+  restoreFailure?: string
+  /**
+   * The transcript said syncing was interrupted: the watch dropped, or Delta stopped syncing the
+   * checkout. It says syncing resumed once both are back, and the band shows the session reconnecting.
+   */
+  interrupted?: true
+  /**
+   * For a checkout Delta stopped syncing without naming who holds it: `mounted` once a restore in the
+   * current pause mounted it again, and `conflict` once a check after that still found it stopped, so
+   * it was reported as another thread's and is no longer mounted again.
+   */
+  unownedRemount?: 'mounted' | 'conflict'
+  /**
    * Why Delta refused to restore the saved checkout's mount for good, such as a folder it manages for
    * another thread. Prompts keep recording locally, and nothing restores the checkout again until an
    * explicit /delta-share or the session resumes.
@@ -657,6 +673,9 @@ export function resetRuntime(runtime: SessionState) {
   runtime.mounted = undefined
   runtime.restoring = undefined
   runtime.restoringCheckout = undefined
+  runtime.restoreFailure = undefined
+  runtime.interrupted = undefined
+  runtime.unownedRemount = undefined
   runtime.checkoutRefusal = undefined
   runtime.moveTo = undefined
   runtime.notes = []

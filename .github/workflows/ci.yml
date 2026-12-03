@@ -54,6 +54,10 @@ jobs:
         run: npx --yes --package typescript@7.0.2 tsc -p . --verbatimModuleSyntax
       - name: Check CLI setup
         run: python3 scripts/check-cli-setup.py
+      - name: Check the process.run timeout message
+        # The plugin tells a Delta command that timed out from one that could not start only by Claude
+        # Code's message, so each version in the matrix is checked against the plugin's pattern.
+        run: python3 scripts/check-process-timeout.py
 
   # The one check `develop` and `main` require, so the matrix can change without touching the rule. See
   # `.agents/skills/land/SKILL.md`.

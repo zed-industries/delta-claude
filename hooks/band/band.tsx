@@ -210,9 +210,11 @@ async function statusView(host: Host): Promise<StatusState> {
     notSyncing: notSyncing(),
     // Within the grace after a drop, the band carries on as if the watch were live.
     connection: watch.connection,
-    reconnecting: watch.reconnecting,
+    // Delta stopping the checkout's sync reads as a reconnect, which the plugin makes on its own.
+    reconnecting: watch.reconnecting || !!state?.interrupted && state.pauses.has('checkout'),
     error: watch.error,
-    deliveryPause: state?.pauses.get('delivery') ?? state?.pauses.get('verification') ?? state?.pauses.get('checkout'),
+    deliveryPause: state?.pauses.get('delivery') ?? state?.pauses.get('verification') ??
+      (state?.interrupted ? undefined : state?.pauses.get('checkout')),
     retryReason: state?.retryTimer ? state.retryReason : undefined,
     progress: currentProgress(),
     spinner: bandState.spinner,

@@ -672,7 +672,11 @@ export function fakeThreads(hostOn: On, options: {
     inviteFailures: {} as Record<string, string>,
     /** Replaces the default watch readiness and snapshot. */
     onWatch: undefined as ((watch: Watch, index: number) => void) | undefined,
-    commandFault: undefined as { operation: string; message: string; code?: string; reason?: string; retryable?: boolean; after?: boolean; exitCode?: number } | undefined,
+    /**
+     * A `thread` command fails with Delta's envelope, or with `hang` never answers: the run rejects once
+     * its timeout passes, as the engine rejects a command still running then.
+     */
+    commandFault: undefined as { operation: string; message: string; code?: string; reason?: string; retryable?: boolean; after?: boolean; exitCode?: number; hang?: boolean } | undefined,
     /** The thread whose managed checkout the session's folder is, answering its own status. */
     managedParent: undefined as { thread: string; title?: string; visibility?: string; registered?: boolean } | undefined,
     /** `worktree list`'s managed checkouts; undefined answers as a Delta from before it listed them. */
@@ -1679,6 +1683,11 @@ export function fakeThreads(hostOn: On, options: {
     }
     const fault = fake.commandFault?.operation === operation ? fake.commandFault : undefined
     const failed = () => output(JSON.stringify(cliFixture('error', faultEnvelope(fault!))), fault!.exitCode ?? 2)
+    if (fault?.hang) {
+      const timeoutMs = e.init?.timeoutMs ?? 30_000
+      await fake.clock.sleep(timeoutMs)
+      return { deny: `$.process.run(${argv[0]}) aborted: still running after ${timeoutMs}ms` } as never
+    }
     if (fault && !fault.after) return failed()
     if (operation === 'create') {
       const organization = parsed!.options['--organization']

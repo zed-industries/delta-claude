@@ -66,7 +66,7 @@ test('the mark carries the connection, and a failure adds its reason below', () 
   const reconnecting = renderBand({ ...live, connection: 'retrying', reconnecting: true, people,
     turn: { state: 'remote', name: 'Maya', id: 'u-maya' } }, WIDE)
   expect(reconnecting.mark.text).toBe('◌')
-  expect(text(reconnecting.label)).toBe(' Delta · Offline')
+  expect(text(reconnecting.label)).toBe(' Delta · Reconnecting')
   expect(text(reconnecting.right)).toBe('Maya, Sam, Ada')
   expect(reconnecting.right.filter((segment) => segment.bold).every((segment) => segment.dim)).toBe(true)
   expect(renderBand({ ...live, retryReason: 'timeout' }, WIDE).detail?.[0]?.text).toContain('timeout')

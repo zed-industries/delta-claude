@@ -849,7 +849,7 @@ describe('joining', () => {
     await finishJoin(fake)
     fake.live()!.write('{"type":"item","item":{"id":""}}\n')
     await fake.settle()
-    expect(fake.logs.some((log) => log.startsWith('Connection interrupted'))).toBe(true)
+    expect(fake.logs).toContain('Syncing interrupted. Reconnecting…')
     expect((await $.prompt.submit(prompt('invalid'))).drop).toBeDefined()
     await fake.advance(1000)
     expect((await $.prompt.submit(prompt('ready after automatic reconnect'))).drop).toBeUndefined()

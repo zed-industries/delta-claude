@@ -34,6 +34,7 @@ import { capturesEdits, startCapture } from './edit-capture'
 import type { ToolRecords } from './tool-records'
 import { liveFor, rememberStatus } from '../watch/watch'
 import { settleRemote, storeShownRow } from '../watch/rows'
+import { beginRestoreCheckout, checkoutNeedsMount } from '../sharing/checkout'
 import { scheduleMove } from '../sharing/join'
 import { shownCommandRewrite } from '../watch/row-delivery'
 import { beginAppend, beginShare, endAppend, waitForSnapshot } from '../sharing/share'
@@ -301,6 +302,7 @@ export async function verifyCheckout(host: Host, binding: Binding) {
     resumeCheckout(runtime, 'verification')
     resumeCheckout(runtime, 'checkout')
     runtime.joinFailure = undefined
+    if (liveFor(binding.session)) await announceResumed(host, runtime)
   }
   await rememberStatus(host, binding.session, status)
   return status
@@ -309,16 +311,55 @@ export async function verifyCheckout(host: Host, binding: Binding) {
 /**
  * Stop delivery because Delta reports the session's own checkout unavailable, and say so once: the
  * pause lasts until a check finds the checkout ready, and a session that records offline keeps taking
- * prompts meanwhile. When only synchronization stopped, this process's mount command no longer
- * keeps it running, so it is ended and the next prompt mounts the checkout again.
+ * prompts meanwhile. When only synchronization stopped, as after Delta restarts, this process's mount
+ * command no longer keeps it running, so it is ended once per pause, and every report of the stop
+ * mounts the checkout again unless a mount is already running. The watcher reports it on each
+ * reconnect, so syncing resumes without waiting for a prompt. When Delta did not say who holds the
+ * checkout, it is mounted again once: a report after that mount is the conflict, said once.
  */
 export async function pauseForCheckout(host: Host, state: SessionState, binding: Binding, error: CheckoutUnavailableError) {
-  if (state.pauses.has('checkout')) return
-  pauseCheckout(state, 'checkout', error.summary)
-  host.ui.invalidate()
   const offline = recordsOffline(binding.session, binding)
-  if (offline && error.syncStopped && binding.checkout) await stopWorktreeMount(binding.session, binding.checkout)
-  await host.ui.log(`Syncing paused: ${error.message}.${offline ? ' Claude keeps working.' : ''}`, { to: 'transcript' })
+  const reconnects = offline && error.syncStopped
+  if (state.unownedRemount === 'conflict' && error.conflict) return
+  if (state.pauses.has('checkout') && state.unownedRemount === 'mounted' && error.conflict) {
+    // Mounting it again did not make Delta sync it, so another thread holds it.
+    state.unownedRemount = 'conflict'
+    state.interrupted = undefined
+    pauseCheckout(state, 'checkout', error.conflict.summary)
+    host.ui.invalidate()
+    if (binding.checkout) await stopWorktreeMount(binding.session, binding.checkout)
+    await host.ui.log(`Syncing paused: ${error.conflict.message}.${offline ? ' Claude keeps working.' : ''}`, { to: 'transcript' })
+    return
+  }
+  if (!state.pauses.has('checkout')) {
+    state.unownedRemount = undefined
+    pauseCheckout(state, 'checkout', error.summary)
+    host.ui.invalidate()
+    if (reconnects && binding.checkout) await stopWorktreeMount(binding.session, binding.checkout)
+    if (reconnects) await announceInterrupted(host, state, error.message)
+    else await host.ui.log(`Syncing paused: ${error.message}.${offline ? ' Claude keeps working.' : ''}`, { to: 'transcript' })
+  }
+  if (reconnects && checkoutNeedsMount(binding.session, binding)) beginRestoreCheckout(host, binding.session, { quiet: true })
+}
+
+/**
+ * Say once that syncing was interrupted and the plugin is reconnecting, for a drop it recovers from
+ * on its own. The reason goes to the debug log: it is Delta's, and the person has nothing to do.
+ */
+export async function announceInterrupted(host: Host, state: SessionState, reason: string) {
+  await host.ui.log(`Syncing interrupted: ${reason}`, { to: 'debug' })
+  if (state.interrupted) return
+  state.interrupted = true
+  host.ui.invalidate()
+  await host.ui.log('Syncing interrupted. Reconnecting…', { to: 'transcript' })
+}
+
+/** Say syncing resumed once an interruption announced above has fully recovered. */
+export async function announceResumed(host: Host, state: SessionState) {
+  if (!state.interrupted || state.pauses.has('checkout')) return
+  state.interrupted = undefined
+  host.ui.invalidate()
+  await host.ui.log('Syncing resumed.', { to: 'transcript' })
 }
 
 /**

@@ -966,6 +966,19 @@ describe('sharing', () => {
     fake.expectClean()
   })
 
+  test('a share Delta never answers says Delta did not answer, not that the CLI cannot run, and a retry finishes it', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('initial')] })
+    await $.session.start(sessionStart)
+    // Delta still reconnecting after an update holds `thread share` until the plugin gives up on it.
+    fake.commandFault = { operation: 'share', message: 'unanswered', hang: true }
+    const sharing = fake.share($)
+    await fake.advance(120_000)
+    expect(await sharing).toBe("Delta sharing failed: thread share: Delta didn't answer within 120 seconds; it may still be starting or reconnecting. Retry /delta-share once Delta responds; saved records retain their sequence.")
+    fake.commandFault = undefined
+    expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
+    fake.expectClean()
+  })
+
   test('a share that fails before the watcher restarts leaves prompts accepted', async ($, on) => {
     const fake = fakeThreads(on, { messages: [userText('one')] })
     await $.session.start(sessionStart)
@@ -1360,7 +1373,7 @@ describe('sharing', () => {
       expect(fake.logs.filter((log) => log.startsWith('Syncing paused'))).toEqual([
         `Syncing paused: Delta now tracks ${CHECKOUT} as a different worktree than the one this session attached. Run /delta-share to attach the current one. Claude keeps working.`,
       ])
-      expect(fake.logs.some((log) => log.includes('Connection interrupted'))).toBe(false)
+      expect(fake.logs.some((log) => log.startsWith('Syncing interrupted'))).toBe(false)
       expect(fake.binding()).toEqual(saved)
       expect(fake.records()).toHaveLength(1)
       expectNoSetupCommands(fake, commands)
@@ -3050,30 +3063,28 @@ describe('the watch', () => {
     await $.session.start(sessionStart)
     await fake.share($)
     const binding = fake.binding() as any
+    const mounts = () => fake.operations().filter((operation) => operation === 'worktree mount').length
+    const mounted = mounts()
     const inactive = { reference: binding.checkoutReference, checkouts: [{ directory: binding.checkout, state: 'inactive', active: false }] }
     fake.statusPatch = { worktrees: { status: 'available', items: [inactive] } }
     await $.tool.call(bash('while-inactive', 'echo queued'))
     await fake.settle()
     expect(fake.records()).toHaveLength(1)
-    const notice = `Syncing paused: Delta is no longer syncing ${binding.checkout}. Run /delta-share to sync it again. Claude keeps working.`
-    expect(fake.logs.filter((log) => log.includes('Delta is no longer syncing'))).toEqual([notice])
-    // The band names the problem without the path, which would push the advice off its row.
-    expect(await drawBandText($)).toContain('Delta is no longer syncing this folder. Run /delta-share to sync it again')
-    // Delta still lists the checkout, so the mount command that no longer syncs it was ended, and the
-    // next prompt mounts it again. Claude's prompts and turns go on meanwhile, and their records queue.
-    const mounts = () => fake.operations().filter((operation) => operation === 'worktree mount').length
-    const mounted = mounts()
-    expect((await $.prompt.submit(prompt('keeps working'))).drop).toBeUndefined()
-    await fake.settle()
+    const notice = 'Syncing interrupted. Reconnecting…'
+    expect(fake.logs.filter((log) => log.startsWith('Syncing'))).toEqual([notice])
+    // Delta still lists the checkout, so the mount command that no longer syncs it was ended and the
+    // checkout mounted again, without waiting for a prompt. Prompts and turns go on meanwhile, and
+    // their records queue.
     expect(mounts()).toBe(mounted + 1)
+    expect((await $.prompt.submit(prompt('keeps working'))).drop).toBeUndefined()
     await $.turn.start(turnStart('unsynced', 'keeps working'))
     await fake.settle()
     await $.turn.complete(turnComplete('unsynced'))
     await fake.settle()
     expect(fake.aborts).toEqual([])
     expect(fake.records()).toHaveLength(1)
-    expect(fake.logs.filter((log) => log.includes('Delta is no longer syncing'))).toEqual([notice])
-    // Mounting again did not help, and it is not tried on every prompt.
+    expect(fake.logs.filter((log) => log.startsWith('Syncing'))).toEqual([notice])
+    // Mounting again did not help, and it is not tried again while that mount runs.
     expect(mounts()).toBe(mounted + 1)
     // The next prompt finds the checkout ready, and everything queued goes out.
     fake.statusPatch = undefined
@@ -3082,6 +3093,68 @@ describe('the watch', () => {
     await fake.settle()
     expect((fake.binding() as any).pending).toEqual([])
     expect(fake.records().length).toBeGreaterThan(1)
+    expect(fake.logs.filter((log) => log.startsWith('Syncing'))).toEqual([notice, 'Syncing resumed.'])
+    fake.expectClean()
+  })
+
+  test('after Delta restarts, the watcher mounts the stopped checkout again and syncing resumes without a prompt', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    const binding = fake.binding() as any
+    const mounts = () => fake.operations().filter((operation) => operation === 'worktree mount').length
+    const mounted = mounts()
+    // The plugin's own mount is a standalone owner, so Delta reports the checkout detached. A restart
+    // stops that mount and drops the watch; Delta builds before `owner` say nothing more.
+    const stopped = { reference: binding.checkoutReference, checkouts: [{ directory: binding.checkout, state: 'detached', active: false }] }
+    fake.statusPatch = { worktrees: { status: 'available', items: [stopped] } }
+    fake.live()!.exit(1)
+    // The watcher waits out its reconnect delay before it asks Delta again.
+    while (mounts() === mounted) await fake.advance(1_000)
+    expect(mounts()).toBe(mounted + 1)
+    expect(fake.logs.filter((log) => log.includes('different Delta thread'))).toEqual([])
+    // The dropped watch and the stopped checkout are one interruption, said once, with the band reconnecting.
+    expect(fake.logs.filter((log) => log.startsWith('Syncing'))).toEqual(['Syncing interrupted. Reconnecting…'])
+    expect(await drawBandText($)).toContain('Reconnecting')
+    expect(await drawBandText($)).not.toContain('Restor')
+    await $.tool.call(bash('while-stopped', 'echo queued'))
+    await fake.settle()
+    expect(fake.records()).toHaveLength(1)
+    // Once Delta syncs it, the watcher's next connection delivers what queued, with no prompt.
+    fake.statusPatch = undefined
+    while ((fake.binding() as any).pending.length) await fake.advance(1_000)
+    expect(fake.records().length).toBeGreaterThan(1)
+    expect(mounts()).toBe(mounted + 1)
+    expect(fake.logs.filter((log) => log.startsWith('Syncing'))).toEqual(['Syncing interrupted. Reconnecting…', 'Syncing resumed.'])
+    expect(await drawBandText($)).toContain('Syncing')
+    fake.expectClean()
+  })
+
+  for (const owner of [undefined, 'standalone'] as const) test(`a checkout still stopped after it is mounted again ${owner ? `keeps reconnecting when Delta names a ${owner} owner` : 'is another thread\'s when Delta names no owner'}`, async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    const binding = fake.binding() as any
+    const mounts = () => fake.operations().filter((operation) => operation === 'worktree mount').length
+    const mounted = mounts()
+    const stopped = { reference: binding.checkoutReference,
+      checkouts: [{ directory: binding.checkout, state: 'detached', active: false, ...owner ? { owner } : {} }] }
+    fake.statusPatch = { worktrees: { status: 'available', items: [stopped] } }
+    fake.live()!.exit(1)
+    // Several reconnects, each asking Delta again after the one mount made for this pause.
+    for (let watches = fake.watches.length; fake.watches.length < watches + 4;) await fake.advance(1_000)
+    expect(mounts()).toBe(mounted + 1)
+    const said = fake.logs.filter((log) => log.startsWith('Syncing'))
+    if (owner) {
+      // Delta says nothing else holds it, so the plugin waits for Delta to sync it.
+      expect(said).toEqual(['Syncing interrupted. Reconnecting…'])
+      expect(await drawBandText($)).toContain('Reconnecting')
+    } else {
+      // Mounting it again did not help, so the owner Delta did not name is another thread, said once.
+      expect(said).toEqual(['Syncing interrupted. Reconnecting…',
+        `Syncing paused: ${binding.checkout} is attached to a different Delta thread. Run /delta-share to attach it to this one. Claude keeps working.`])
+      expect(await drawBandText($)).toContain('Paused')
+    }
     fake.expectClean()
   })
 
@@ -3245,10 +3318,12 @@ describe('the watch', () => {
     const watches = fake.watches.length
     fake.live()!.frame({ error: { code, message: 'start a new watch', retryable: true } })
     await fake.settle()
-    expect(fake.logs.some((log) => log.includes(code))).toBe(true)
+    expect(fake.logs).toContain('Syncing interrupted. Reconnecting…')
     await fake.advance(1000)
     expect(fake.watches.length).toBe(watches + 1)
     expect(fake.live()?.ready).toBe(true)
+    await fake.settle()
+    expect(fake.logs).toContain('Syncing resumed.')
     expect((await $.prompt.submit(prompt('after reconnect'))).drop).toBeUndefined()
     fake.expectClean()
   })
@@ -3918,7 +3993,7 @@ describe('remote activity', () => {
     expect(fake.rows).toEqual([])
     if (loss === 'disconnect') {
       expect((await $.prompt.submit(prompt('disconnected'))).drop).toBeDefined()
-      expect(fake.logs.some((log) => log.startsWith('Connection interrupted'))).toBe(true)
+      expect(fake.logs).toContain('Syncing interrupted. Reconnecting…')
     }
     await $.turn.complete(turnComplete('native-owned', 'aborted'))
     await fake.settle()
@@ -3942,7 +4017,7 @@ describe('remote activity', () => {
     await fake.settle()
     live.exit(2)
     await fake.settle()
-    expect(fake.logs.some((log) => log.startsWith('Connection interrupted'))).toBe(true)
+    expect(fake.logs).toContain('Syncing interrupted. Reconnecting…')
     expect(JSON.stringify(await $.ui.render(abovePrompt))).not.toContain('complete response')
     expect(fake.entered).toEqual([])
     expect(fake.records()).toHaveLength(records)
