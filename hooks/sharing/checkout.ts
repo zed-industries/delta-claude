@@ -173,10 +173,7 @@ export async function recordDirectory(
     await check()
     if ((binding.checkout && samePath(binding.checkout, directory)) ||
         binding.mounts?.some((tree) => samePath(tree.directory, directory))) return { kind: 'present', directory }
-    const team = await savedOrganization(host, directory)
-    const threadTeam = threadOrganization(binding)
-    if (team && threadTeam && team !== threadTeam)
-      throw new Error(`Its Delta settings sync it to ${organizationName(team) ?? team}, not to this thread's team, ${organizationName(threadTeam) ?? threadTeam}`)
+    await requireCheckoutOrganization(host, binding, directory)
     const existing = binding.additionalCheckouts?.find((tree) => samePath(tree.directory, directory))
     const worktrees = existing && (await threadStatus(host, thread, producerOf(binding))).worktrees
     const attached = worktrees?.status === 'available' &&
@@ -207,10 +204,11 @@ export async function recordDirectory(
 /**
  * What removing a directory from a session's recording did: nothing while the session isn't recording,
  * nothing for a directory no added checkout holds, refused the session's own or its joined thread's
- * checkout, detached an added checkout, or why it couldn't.
+ * checkout (`gone` when it is the session's own and its folder no longer exists), detached an added
+ * checkout, or why it couldn't.
  */
 export type RemovedDirectory =
-  | { kind: 'not recording' } | { kind: 'absent' } | { kind: 'own'; directory: string }
+  | { kind: 'not recording' } | { kind: 'absent' } | { kind: 'own'; directory: string; gone: boolean }
   | { kind: 'removed'; directory: string } | { kind: 'failed'; reason: string }
   | { kind: 'ambiguous' | 'list'; directories: string[] }
 
@@ -249,8 +247,10 @@ export async function removeDirectory(
     // checkout holding `path` is the one meant, whether it was added or is the session's own.
     const own = innermost(protectedCheckouts.filter((tree) => isWithin(path, tree.directory)))
     const added = innermost(additional.filter((tree) => isWithin(path, tree.directory)))
-    if (own && !(added && isWithin(added.directory, own.directory) && !samePath(added.directory, own.directory)))
-      return { kind: 'own', directory: own.directory }
+    if (own && !(added && isWithin(added.directory, own.directory) && !samePath(added.directory, own.directory))) {
+      const gone = !!binding.checkout && samePath(own.directory, binding.checkout) && !await host.fs.exists(own.directory)
+      return { kind: 'own', directory: own.directory, gone }
+    }
     if (!added) return { kind: 'absent' }
     try {
       await releaseCheckout(host, session, added.directory)
@@ -506,9 +506,95 @@ function followsCheckout(binding: Binding): binding is CheckoutBinding {
     !!binding.checkout && !!binding.checkoutReference
 }
 
-/** End the session's mount of `directory` and wait until Delta has taken in what changed there. */
+/**
+ * End the session's mount of `directory` and wait until Delta has taken in what changed there. A folder
+ * that no longer exists has nothing left to take in, so nothing waits for it.
+ */
 async function releaseCheckout(host: Host, session: string, directory: string) {
-  if (await stopWorktreeMount(session, directory)) await awaitCheckoutReleased(host, directory)
+  if (await stopWorktreeMount(session, directory) && await host.fs.exists(directory))
+    await awaitCheckoutReleased(host, directory)
+}
+
+/** Refuse `directory` as a checkout of `binding`'s thread when its Delta settings sync it to another organization. */
+export async function requireCheckoutOrganization(host: Host, binding: Binding, directory: string) {
+  const organization = await savedOrganization(host, directory)
+  if (!organization) return
+  const threadTeam = threadOrganization(binding)
+  if (!threadTeam)
+    throw new Error(`This checkout syncs to ${organizationName(organization) ?? organization}, but Delta could not confirm this thread's organization`)
+  if (organization !== threadTeam)
+    throw new Error(`Its Delta settings sync it to ${organizationName(organization) ?? organization}, not to this thread's team, ${organizationName(threadTeam) ?? threadTeam}`)
+}
+
+/** Record the detach receipt but keep the path and return target until a replacement is saved. */
+export async function detachRemovedCheckout(host: Host, binding: Binding, check: () => Promise<void>) {
+  const { session, thread, checkout, checkoutReference: reference } = binding
+  if (!checkout || !thread) throw new Error('There is no checkout to replace')
+  if (await host.fs.exists(checkout))
+    throw new Error(`${checkout} still exists. Run /cd ${checkout}, then /delta-share`)
+  if (!reference) return
+  await releaseCheckout(host, session, checkout)
+  await check()
+  await worktreeDetach(host, reference, thread)
+  await serial(async () => {
+    const current = await load(host, session)
+    if (current.thread !== thread || current.checkout !== checkout || current.checkoutReference !== reference)
+      throw new Error('The session checkout changed while it was being detached')
+    await save(host, { ...current, checkoutReference: undefined })
+  })
+}
+
+/**
+ * Return a session whose worktree was removed without ExitWorktree, as `git worktree remove` does, to the
+ * checkout it left with EnterWorktree, as ExitWorktree would have, and say so. Nothing changes while the
+ * worktree exists, or once the checkout it left is gone too: `/delta share` then attaches the folder the
+ * session works in now. A failed move is reported, and the next prompt tries again.
+ */
+export async function leaveRemovedWorktree(host: Host, session: string) {
+  const runtime = stateFor(session)
+  runtime.leavingRemovedWorktree ??= returnFromRemovedWorktree(host, session)
+    .finally(() => { runtime.leavingRemovedWorktree = undefined })
+  return runtime.leavingRemovedWorktree
+}
+
+async function returnFromRemovedWorktree(host: Host, session: string): Promise<'retry' | undefined> {
+  const owns = stillActive(session)
+  const binding = await serial(() => load(host, session))
+  if (requests.share || !binding.thread || !binding.snapshot || binding.joined || binding.stopped || binding.continuedIn ||
+      !binding.checkout || !binding.worktreeReturn) return
+  const { thread, checkout: removed, worktreeReturn: to } = binding
+  if (await host.fs.exists(removed) || !await host.fs.exists(to.checkout) || !owns()) return
+  const check = async () => {
+    if (!owns()) throw new Error('The session changed while returning to its checkout')
+  }
+  const runtime = stateFor(session)
+  try {
+    await holdingDelivery(host, session, async () => {
+      await requireContract(host, session)
+      await requireCheckoutOrganization(host, binding, to.checkout)
+      await check()
+      await detachRemovedCheckout(host, binding, check)
+      const reference = await attachWorktree(host, to.checkout, thread, to.checkoutReference, check, session)
+      await check()
+      await serial(async () => save(host, {
+        ...await load(host, session), checkout: to.checkout, checkoutReference: reference,
+        worktreeReturn: undefined, pendingWorktree: undefined,
+      }, owns))
+      runtime.checkoutRefusal = undefined
+      runtime.restoreFailure = undefined
+      runtime.joinFailure = undefined
+      runtime.interrupted = undefined
+      runtime.unownedRemount = undefined
+      resumeCheckout(runtime, 'checkout')
+      resumeCheckout(runtime, 'verification')
+    })
+  } catch (error) {
+    if (owns()) await report(host, error)
+    return 'retry'
+  }
+  if (!owns()) return
+  finishProgress(host, 'Moved back to the checkout this session left', 'done')
+  await host.ui.log(`${removed} was removed, so Delta moved this session back to ${to.checkout}.`, { to: 'transcript' })
 }
 
 /**
@@ -524,6 +610,8 @@ async function moveCheckout(
   if (!followsCheckout(binding) || samePath(binding.checkout, directory)) return
   const { thread } = binding
   const left = { checkout: binding.checkout, checkoutReference: binding.checkoutReference }
+  if (known !== undefined) await requireCheckoutOrganization(host, binding, directory)
+  if (!owns()) return
   await releaseCheckout(host, session, left.checkout)
   if (!owns()) return
   await worktreeDetach(host, left.checkoutReference, thread)

@@ -11,7 +11,8 @@ import {
 import { CONTRACT_TIMEOUT_MS, requireContract, resolveCli, threadCreate } from '../cli/delta-cli'
 import { authenticationHost, claudeInteraction, notifyOnce, setupEnv } from './interaction'
 import {
-  attachWorktree, beginRestoreCheckout, checkoutNeedsMount, mountCheckout, restoreAdditionalCheckouts,
+  attachWorktree, beginRestoreCheckout, checkoutNeedsMount, leaveRemovedWorktree, mountCheckout,
+  restoreAdditionalCheckouts,
 } from '../sharing/checkout'
 import { adoptFork, isRecordedFork } from '../sharing/fork'
 import { beginRestore, claimHandoff, pendingHandoff, startParticipation } from '../sharing/join'
@@ -265,8 +266,6 @@ async function activateSession(host: Host, session: string, isCurrent: () => boo
       retryAutomaticActivation(host, session, runtime)
       return
     }
-    // A shared session's own checkout stays synchronized only while this process runs its mount.
-    const needsCheckoutMount = checkoutNeedsMount(session, binding)
     if (binding.snapshot && boundDirectory(binding)) {
       pauseCheckout(runtime, 'watcher')
       try { await requireContract(host, session) }
@@ -287,8 +286,18 @@ async function activateSession(host: Host, session: string, isCurrent: () => boo
         beginRestore(host, session)
         return
       }
+      // Return first, then let the normal restore own the primary mount and all added mounts.
+      if (binding.worktreeReturn) {
+        const recovery = await leaveRemovedWorktree(host, session)
+        if (!ownsActivation()) return
+        if (recovery === 'retry') {
+          resumeCheckout(runtime, 'watcher')
+          return
+        }
+        binding = runtime.binding = await serial(() => load(host, session))
+      }
     }
-    if (needsCheckoutMount) {
+    if (checkoutNeedsMount(session, binding)) {
       beginRestoreCheckout(host, session)
       return
     }

@@ -6,7 +6,7 @@ import {
 } from '../setup/activation'
 import { isRecordedFork } from '../sharing/fork'
 import { recordsOffline, requireBoundCheckout, verifyCheckout } from './delivery'
-import { beginRestoreCheckout, checkoutNeedsMount } from '../sharing/checkout'
+import { beginRestoreCheckout, checkoutNeedsMount, leaveRemovedWorktree } from '../sharing/checkout'
 import { HANDOFF_ACKNOWLEDGEMENT, HANDOFF_PROMPT } from '../sharing/handoff'
 import { ownsSteering, promptGate } from '../sharing/lifecycle'
 import {
@@ -98,6 +98,8 @@ export async function admitPrompt(host: Host, e: HookEvent<'prompt.submit'>, nex
     }
   }
   if (!runtime.binding?.snapshot) return next(e)
+  // A worktree removed without ExitWorktree returns the session to the checkout it left, before anything checks it.
+  const returning = runtime.binding.worktreeReturn && await leaveRemovedWorktree(host, session)
   // A session that records offline does not wait for the watcher and never drops a prompt for a
   // delivery pause: the pause stops delivery, and this prompt retries delivery and any incomplete
   // automatic activation once. A poison record simply stays queued, its notice shown once.
@@ -109,7 +111,8 @@ export async function admitPrompt(host: Host, e: HookEvent<'prompt.submit'>, nex
     if (runtime.pauses.has('delivery')) resumeCheckout(runtime, 'delivery')
     retryAutomaticActivation(host, session, runtime)
     // A checkout whose mount failed to come back, or ended, is restored again in the background.
-    if (offline && !incomplete && checkoutNeedsMount(session, runtime.binding)) beginRestoreCheckout(host, session)
+    if (offline && !incomplete && returning !== 'retry' && checkoutNeedsMount(session, runtime.binding))
+      beginRestoreCheckout(host, session)
   } else if (runtime.pauses.has('delivery')) {
     // Watching again cannot lift a refusal, so do not restart the watcher for one.
     return { drop: `${runtime.pauses.get('delivery') ?? pauseNotice(runtime)}${pauseSessionHint(runtime.binding)} The prompt was not submitted.` }
@@ -131,7 +134,10 @@ export async function admitPrompt(host: Host, e: HookEvent<'prompt.submit'>, nex
     // A prompt that arrives mid-activation records locally while create, upload, and attach finish,
     // and one that arrives while the checkout's mount is restored, or after Delta refused to restore
     // it, records locally: an unmounted checkout cannot pass verification.
-    if (!activationIncomplete(runtime) && !runtime.restoringCheckout && !runtime.checkoutRefusal) {
+    // A detached checkout keeps its path while its replacement is pending; only delivery needs a mount.
+    const replacing = offline && (returning === 'retry' ||
+      (!!runtime.binding.checkout && !runtime.binding.checkoutReference))
+    if (!activationIncomplete(runtime) && !runtime.restoringCheckout && !runtime.checkoutRefusal && !replacing) {
       // Delivery asks Delta about the checkout before every send, so a prompt doesn't wait for that.
       // A session a failed check paused asks again here, which is how it recovers.
       if (runtime.pauses.has('verification') || runtime.pauses.has('checkout')) await verifyCheckout(host, runtime.binding)

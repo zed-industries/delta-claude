@@ -234,7 +234,9 @@ async function detachCommand(host: Host, path: string): Promise<string> {
     case 'list': return outcome.directories.length
       ? `${DETACH_USAGE}\n\nAdded checkouts:\n${outcome.directories.join('\n')}`
       : `${DETACH_USAGE}\n\nThis session has no added checkouts.`
-    case 'own': return `${outcome.directory} is a checkout this session works in, so Delta keeps syncing it while the session syncs.`
+    case 'own': return outcome.gone
+      ? `${outcome.directory} was this session's checkout and no longer exists. Run /delta-share from the folder you work in now to sync that instead.`
+      : `${outcome.directory} is a checkout this session works in, so Delta keeps syncing it while the session syncs.`
     case 'removed': return `Removed ${outcome.directory} from this Delta thread. Local files are unchanged.`
     case 'failed': return `Delta could not remove ${checkout} from this session's thread: ${outcome.reason}.`
     default: {

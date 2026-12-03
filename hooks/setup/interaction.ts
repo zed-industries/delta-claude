@@ -4,7 +4,7 @@
  */
 import { type AuthenticationHost, type BrowserWait, requireAuthentication } from '../cli/auth'
 import { clearProgress, reportedProgress, type Progress, setProgress } from '../band/band'
-import { authStatus, INTEGRATION_ENV, orgInvite, resolveCli, threadContract } from '../cli/delta-cli'
+import { asClaudeCode, authStatus, orgInvite, resolveCli, threadContract } from '../cli/delta-cli'
 import { createOrganization, listOrganizations } from './organizations'
 import { samePath } from '../core/paths'
 import { activation, stateFor, stillActive } from '../core/session-state'
@@ -27,7 +27,7 @@ export async function authenticationHost(host: Host): Promise<AuthenticationHost
   return {
     windows,
     sleep: (milliseconds, signal) => host.clock.sleep(milliseconds, { signal }),
-    spawn: (argv) => host.process.spawn({ argv, env: { ...INTEGRATION_ENV } }),
+    spawn: (argv) => host.process.spawn({ argv, ...asClaudeCode(host) }),
     ask: (question, options) => claudeInteraction(host).ask(question, { options, header: 'Delta' }),
     open: (url) => openInBrowser(host, url, windows),
     waiting: (waitingFor) => {

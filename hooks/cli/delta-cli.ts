@@ -35,6 +35,14 @@ import {
  */
 export const INTEGRATION_ENV = { DELTA_CLI_INTEGRATION: 'claude_code' }
 
+/**
+ * How every Delta command starts: marked as Claude Code's, from the plugin's directory. Commands get checkout
+ * paths explicitly, so they can still start when Claude's working directory has been removed.
+ */
+export function asClaudeCode(host: Host, env?: Record<string, string>) {
+  return { cwd: host.plugin.root, env: { ...env, ...INTEGRATION_ENV } }
+}
+
 /** How a person ran a share or join: `/delta share` (`delta_subcommand`) or `/delta-share` (`dedicated_command`). */
 export type CommandForm = 'delta_subcommand' | 'dedicated_command'
 
@@ -73,7 +81,7 @@ export function forgetContract(session: string) {
  * through `install`; without it, a missing CLI is an error, so only an explicit command installs.
  */
 export async function resolveCli(host: Host, install?: (progress: string) => void) {
-  return cli.resolve((argv, init) => host.process.run(argv, { ...init, env: { ...init?.env, ...INTEGRATION_ENV } }),
+  return cli.resolve((argv, init) => host.process.run(argv, { ...init, ...asClaudeCode(host, init?.env) }),
     install !== undefined,
     install, await host.env.os() === 'Windows_NT'
       ? {
@@ -101,7 +109,7 @@ async function readCommand(host: Host, args: string[], name: string, options: {
   try {
     const executable = await resolveCli(host)
     if (signal.aborted) throw new Error(`Delta ${name} cancelled`)
-    stream = host.process.spawn({ argv: [executable, '--json', ...args], env: { ...env, ...INTEGRATION_ENV } })
+    stream = host.process.spawn({ argv: [executable, '--json', ...args], ...asClaudeCode(host, env) })
   }
   catch (error) { throw new DeltaCommandError('process_failed', `${name}: cannot run Delta CLI (${errorText(error)})`) }
   return readCommandStream(stream, name, signal,
@@ -176,7 +184,7 @@ async function runJson(host: Host, args: string[], options: {
   if (check) await check()
   try {
     return await host.process.run([executable, '--json', ...args], {
-      ...stdin !== undefined ? { stdin } : {}, timeoutMs, env: { ...env, ...INTEGRATION_ENV },
+      ...stdin !== undefined ? { stdin } : {}, timeoutMs, ...asClaudeCode(host, env),
     })
   } catch (error) {
     // The CLI ran, but Delta didn't answer, as while it starts or reconnects after an update.
@@ -198,7 +206,7 @@ export async function orgCommand(
   try {
     const executable = await resolveCli(host)
     const result = await host.process.run([executable, 'org', ...args], {
-      timeoutMs: 120_000, env: { ...INTEGRATION_ENV },
+      timeoutMs: 120_000, ...asClaudeCode(host),
     })
     if (result.isStdoutTruncated || result.isStderrTruncated)
       throw new Error('Organization command output was truncated; check the selection with /delta-org current.')
@@ -355,7 +363,7 @@ async function mountCommand<T>(host: Host, mount: {
   const { session, key, args, name, env, check, ended } = mount
   const executable = await resolveCli(host)
   if (check) await check()
-  const stream = host.process.spawn({ argv: [executable, '--json', ...args], env: { ...env, ...INTEGRATION_ENV } })
+  const stream = host.process.spawn({ argv: [executable, '--json', ...args], ...asClaudeCode(host, env) })
   const process: MountProcess = { session, key, stream, stopping: false, abort: new AbortController() }
   liveMountProcesses.add(process)
   try {
@@ -487,7 +495,7 @@ export async function threadWatch(
     ...externalId ? ['--source', 'claude-code', '--external-id', externalId] : [],
     ...participate ? ['--participate', PRODUCER_NAME] : []]
   if (proceed && !await proceed()) return undefined
-  return host.process.spawn({ argv, env: { ...INTEGRATION_ENV } })
+  return host.process.spawn({ argv, ...asClaudeCode(host) })
 }
 
 /** The longest `thread watch` line read; a snapshot item arrives whole on one line. */

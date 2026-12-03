@@ -614,6 +614,8 @@ export function fakeThreads(hostOn: On, options: {
     linkCommands: [] as string[],
     /** Directories that exist besides the files, such as a git worktree Claude made for a subagent. */
     worktreeDirectories: new Set<string>(),
+    /** Checkout folders deleted or moved away, which `fs.exists` no longer finds. */
+    deletedDirectories: new Set<string>(),
     /** The worktree the main session moved into with EnterWorktree, until ExitWorktree. */
     sessionWorktree: undefined as string | undefined,
     /** Every Agent tool call as it reached Claude, after the plugin's hooks. */
@@ -1323,8 +1325,9 @@ export function fakeThreads(hostOn: On, options: {
     if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
     return { value: { kind: 'file' as const, size: new TextEncoder().encode(text).byteLength, mtimeMs: fake.modified.get(e.path) ?? 0, isLink: false } }
   })
-  on('fs.exists', ($, e) => ({ value: fake.links.has(e.path) || fake.worktreeDirectories.has(e.path) ||
-    [...fake.files.keys()].some((path) => path === fixturePath(e.path) || path.startsWith(`${fixturePath(e.path)}/`)) }))
+  on('fs.exists', ($, e) => ({ value: !fake.deletedDirectories.has(e.path) && (fake.links.has(e.path) ||
+    fake.worktreeDirectories.has(e.path) || e.path === CHECKOUT || e.path === fake.checkoutRoot ||
+    [...fake.files.keys()].some((path) => path === fixturePath(e.path) || path.startsWith(`${fixturePath(e.path)}/`))) }))
   on('fs.list', async ($, e) => {
     fake.listed.push(e.path)
     if (fake.unlistable.has(fixturePath(e.path))) throw new Error(`ENOENT: ${e.path}`)
@@ -1386,6 +1389,8 @@ export function fakeThreads(hostOn: On, options: {
   }
   on('process.run', async ($, e) => {
     expectLabelled(e.argv, e.init?.env)
+    if (e.init?.env?.DELTA_CLI_INTEGRATION === 'claude_code' && fake.deletedDirectories.has(e.init.cwd ?? fake.cwd))
+      return { deny: 'ENOENT: process working directory was removed' }
     const argv = [...e.argv]
     const output = (stdout: string, exitCode = 0, stderr = '') => {
       const bytes = new TextEncoder().encode(stdout)
@@ -1761,6 +1766,8 @@ export function fakeThreads(hostOn: On, options: {
   })
   on('process.spawn', async function* ($, e, next) {
     expectLabelled(e.argv, e.env)
+    if (e.env?.DELTA_CLI_INTEGRATION === 'claude_code' && fake.deletedDirectories.has(e.cwd ?? fake.cwd))
+      throw new Error('ENOENT: process working directory was removed')
     if (e.argv[0] === UPDATE_HELPER) {
       fake.installUpdates.push({ argv: [...e.argv], env: e.env })
       const outcome = fake.helperOutcome

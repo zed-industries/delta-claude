@@ -1994,6 +1994,175 @@ describe('recording', () => {
     fake.expectClean()
   })
 
+  test('a worktree removed without ExitWorktree returns the thread to the checkout it left at the next prompt', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    fake.files.set(POLICY, policy('manual', 'org-1'))
+    await $.session.start(sessionStart)
+    await fake.share($)
+    const original = (fake.binding() as any).checkoutReference
+    const worktree = `${CHECKOUT}/.claude/worktrees/feature`
+    await $.tool.call({ tool: 'EnterWorktree', tool_use_id: 'enter', name: 'feature' } as never)
+    await fake.settle()
+    // `git worktree remove` deletes it without Claude's ExitWorktree.
+    fake.worktreeDirectories.delete(worktree)
+    fake.cwd = worktree
+    fake.deletedDirectories.add(worktree)
+    const beforeReturn = count(fake, 'detach')
+    fake.files.set(POLICY, policy('manual', 'another-organization'))
+    expect((await $.prompt.submit(prompt('with a mismatched return checkout'))).drop).toBeUndefined()
+    expect(fake.logs.some((log) => log.includes("not to this thread's team"))).toBe(true)
+    expect(count(fake, 'detach')).toBe(beforeReturn)
+    fake.files.set(POLICY, policy('manual', 'org-1'))
+    fake.commandFault = { operation: 'attach', message: 'temporarily unavailable', retryable: true }
+    expect((await $.prompt.submit(prompt('while return attachment fails'))).drop).toBeUndefined()
+    expect(fake.binding()).toMatchObject({ checkout: worktree, worktreeReturn: { checkoutReference: original } })
+    expect((fake.binding() as any).checkoutReference).toBeUndefined()
+    const detaches = count(fake, 'detach')
+    fake.commandFault = undefined
+    expect((await $.prompt.submit(prompt('after removal'))).drop).toBeUndefined()
+    await fake.settle()
+    expect(count(fake, 'detach')).toBe(detaches)
+    expect(fake.server.mount).toMatchObject({ directory: CHECKOUT, reference: original })
+    expect([...fake.activeCheckouts.keys()]).toEqual([CHECKOUT])
+    const binding = fake.binding() as any
+    expect(binding).toMatchObject({ checkout: CHECKOUT, checkoutReference: original })
+    expect(binding.worktreeReturn).toBeUndefined()
+    expect(fake.logs).toContain(`${worktree} was removed, so Delta moved this session back to ${CHECKOUT}.`)
+    await $.tool.call(bash('after-return', 'echo back'))
+    await fake.settleUntil(() => JSON.stringify(fake.records()).includes('echo back'))
+    expectStagedRecords(fake, [])
+    // Once back, later prompts leave the checkout alone.
+    const attaches = count(fake, 'attach')
+    expect((await $.prompt.submit(prompt('later'))).drop).toBeUndefined()
+    expect(count(fake, 'attach')).toBe(attaches)
+    fake.expectClean()
+  })
+
+  test('resuming after a worktree disappears restores both the return checkout and added checkouts', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    const worktree = `${CHECKOUT}/.claude/worktrees/feature`
+    await $.tool.call({ tool: 'EnterWorktree', tool_use_id: 'enter', name: 'feature' } as never)
+    fake.checkoutRoot = '/extra'
+    expect((await $.command.run(typedDelta('attach /extra'))).text).toContain('Added /extra')
+    await $.session.end(sessionEnd(fake.session))
+    fake.worktreeDirectories.delete(worktree)
+    fake.checkoutRoot = CHECKOUT
+    const mounts = count(fake, 'worktree mount')
+
+    await $.session.start(sessionStart)
+    await fake.settleUntil(() => fake.activeCheckouts.has(CHECKOUT) && fake.activeCheckouts.has('/extra'))
+    expect(count(fake, 'worktree mount')).toBe(mounts + 2)
+    expect(fake.binding()).toMatchObject({ checkout: CHECKOUT })
+    fake.expectClean()
+  })
+
+  test('a session whose worktree was removed and repository moved shares again from where it is now', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    fake.files.set(POLICY, policy('manual', 'org-1'))
+    await $.session.start(sessionStart)
+    await fake.share($)
+    const thread = (fake.binding() as any).thread
+    const worktree = `${CHECKOUT}/.claude/worktrees/feature`
+    await $.tool.call({ tool: 'EnterWorktree', tool_use_id: 'enter', name: 'feature' } as never)
+    await fake.settle()
+    await $.session.end(sessionEnd(fake.session))
+    // The worktree is removed, and the repository moved before the session resumes from its new folder.
+    fake.worktreeDirectories.delete(worktree)
+    fake.deletedDirectories.add(CHECKOUT)
+    fake.cwd = fake.checkoutRoot = '/moved/repo'
+    fake.gitCommonDir = '/moved/repo/.git'
+    await $.session.start({ ...sessionStart, cwd: '/moved/repo' })
+    await fake.settle()
+    expect((await $.command.run(typedDelta(`detach ${worktree}`))).text)
+      .toBe(`${worktree} was this session's checkout and no longer exists. Run /delta-share from the folder you work in now to sync that instead.`)
+    fake.files.set('/moved/repo/.delta/settings.json', policy('manual', 'another-organization'))
+    expect(await fake.share($)).toContain("not to this thread's team")
+    expect(fake.binding()).toMatchObject({ thread, checkout: worktree, checkoutReference: expect.any(String) })
+    fake.files.delete('/moved/repo/.delta/settings.json')
+
+    fake.commandFault = { operation: 'worktree create', code: 'worktree_storage_failed', message: 'remote is missing git commit' }
+    expect(await fake.share($)).toContain('remote is missing git commit')
+    expect(fake.binding()).toMatchObject({ thread, checkout: worktree, worktreeReturn: { checkout: CHECKOUT } })
+    expect((fake.binding() as any).checkoutReference).toBeUndefined()
+    await $.session.end(sessionEnd(fake.session))
+    await $.session.start({ ...sessionStart, cwd: '/moved/repo' })
+    await fake.settle()
+    expect((await $.prompt.submit(prompt('after failed attachment'))).drop).toBeUndefined()
+    const detaches = count(fake, 'detach')
+    fake.commandFault = undefined
+    expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
+    expect(count(fake, 'detach')).toBe(detaches)
+    const binding = fake.binding() as any
+    expect(binding).toMatchObject({ thread, checkout: '/moved/repo' })
+    expect(binding.worktreeReturn).toBeUndefined()
+    expect(fake.server.mount).toMatchObject({ thread, directory: '/moved/repo' })
+    expect([...fake.activeCheckouts.keys()]).toEqual(['/moved/repo'])
+    expect((await $.prompt.submit(prompt('after sharing again'))).drop).toBeUndefined()
+    fake.expectClean()
+  })
+
+  test('a session whose checkout is gone shares its conversation alone from a folder outside Git', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    const thread = (fake.binding() as any).thread
+    await $.session.end(sessionEnd(fake.session))
+    fake.deletedDirectories.add(CHECKOUT)
+    fake.cwd = '/projects'
+    fake.outsideGit.add('/projects')
+    await $.session.start({ ...sessionStart, cwd: '/projects' })
+    await fake.settle()
+    // The folder can come back while the audience question is open.
+    fake.answerQuestion = () => { fake.deletedDirectories.delete(CHECKOUT) }
+    expect(await fake.share($)).toContain(`this session syncs the checkout ${CHECKOUT}`)
+    expect(fake.binding()).toMatchObject({ checkout: CHECKOUT, checkoutReference: expect.any(String) })
+    expect((fake.binding() as any).neutralDirectory).toBeUndefined()
+    fake.answerQuestion = undefined
+    fake.deletedDirectories.add(CHECKOUT)
+    expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
+    const binding = fake.binding() as any
+    expect(binding).toMatchObject({ thread, neutralDirectory: '/projects' })
+    expect(binding.checkout).toBeUndefined()
+    expect(fake.operations()).toContain('detach')
+    expect(fake.server.mount).toBeUndefined()
+    expect((await $.prompt.submit(prompt('after sharing again'))).drop).toBeUndefined()
+    fake.expectClean()
+  })
+
+  test('a replacement checkout already added to the thread is saved only as primary', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    fake.checkoutRoot = '/extra'
+    expect((await $.command.run(typedDelta('attach /extra'))).text).toContain('Added /extra')
+    const [added] = (fake.binding() as any).additionalCheckouts
+    const mounts = count(fake, 'worktree mount')
+
+    fake.deletedDirectories.add(CHECKOUT)
+    fake.cwd = '/extra'
+    expect(await fake.share($)).toBe(`https://delta.dev/join/${fake.shareId}`)
+    expect(fake.binding()).toMatchObject({ checkout: '/extra', checkoutReference: added.reference, additionalCheckouts: [] })
+    // The added checkout was first mounted before attach supplied its timeline.
+    expect(count(fake, 'worktree mount')).toBe(mounts + 1)
+    expect([...fake.activeCheckouts.keys()]).toEqual(['/extra'])
+    fake.expectClean()
+  })
+
+  test('/delta-share refuses to move a session off its own checkout while that checkout still exists', async ($, on) => {
+    const fake = fakeThreads(on, { messages: [userText('one')] })
+    await $.session.start(sessionStart)
+    await fake.share($)
+    const attaches = count(fake, 'attach')
+    fake.cwd = fake.checkoutRoot = '/another-repo'
+    expect(await fake.share($))
+      .toBe(`Delta didn't share this session: this session syncs the checkout ${CHECKOUT}. Run /cd ${CHECKOUT}, then /delta-share.`)
+    expect(count(fake, 'attach')).toBe(attaches)
+    expect(fake.binding()).toMatchObject({ checkout: CHECKOUT })
+    fake.expectClean()
+  })
+
   test('outbox collection follows durable acknowledgments and never blocks delivery', async ($, on) => {
     const fake = fakeThreads(on, { messages: [userText('one')] })
     const directory = `${CONFIG}/delta-plugin/outbox/${fake.session}`
@@ -4742,6 +4911,11 @@ describe('recording titles', () => {
 })
 
 /** The titles the session recorded for its thread, in order. */
+/** How many `operation` commands the plugin has run so far. */
+function count(fake: ReturnType<typeof fakeThreads>, operation: string) {
+  return fake.operations().filter((ran) => ran === operation).length
+}
+
 function titles(fake: ReturnType<typeof fakeThreads>) {
   return fake.records().flatMap((record) =>
     record.update?.sessionUpdate === 'session_info_update' ? [record.update.title] : [])

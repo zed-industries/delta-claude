@@ -15,7 +15,8 @@ import {
 } from '../cli/delta-cli'
 import { worktreeHistory } from '../cli/command-outcomes'
 import {
-  attachmentText, attachWorktree, managedCheckoutRefusal, mountCheckout, recordDirectory, restoreAdditionalCheckouts,
+  attachmentText, attachWorktree, detachRemovedCheckout, managedCheckoutRefusal, mountCheckout, recordDirectory,
+  requireCheckoutOrganization, restoreAdditionalCheckouts,
 } from './checkout'
 import {
   finishSubthread, managedCheckoutOf, shareInManagedCheckout, stopUnfinishedSubthread, withoutUnsentRecords,
@@ -91,7 +92,8 @@ export async function checkoutRoot(host: Host): Promise<string> {
 /**
  * Where a share records from: the Git checkout Claude works in, or for a session outside every
  * checkout, that directory, which has no checkout of its own (`neutral`). A session already attached to
- * a checkout keeps sharing from one, so it is refused outside it as before.
+ * a checkout keeps sharing from one, so it is refused outside it as before, unless that checkout's folder
+ * is gone: the share then forgets it.
  */
 type SharePlace = { root: string; neutral: boolean }
 
@@ -104,12 +106,19 @@ async function sharePlace(host: Host, binding: Binding): Promise<SharePlace> {
   // Only that answer shares the directory alone: Git missing, or refusing a checkout it found, would otherwise
   // sync a repository's session without its code, and keep it that way after Git works again.
   const outside = result.exitCode !== 0 && /not a git repository/i.test(result.stderr)
-  if (outside && binding.checkout) throw new Error('current directory is not inside a Git checkout; open a checkout first')
   if (!outside) {
     const reason = result.stderr.trim().split('\n')[0]?.replace(/^fatal:\s*/, '').replace(/[.\s]+$/, '')
     throw new Error(`Git could not find this directory's Git checkout${reason ? ` (${reason})` : ''}`)
   }
   return { root: cwd, neutral: true }
+}
+
+async function checkCheckoutReplacement(host: Host, binding: Binding, { root, neutral }: SharePlace) {
+  const sameCheckout = !neutral && binding.checkout !== undefined && samePath(binding.checkout, root)
+  if (binding.checkout && !sameCheckout && await host.fs.exists(binding.checkout))
+    throw new ShareRefusalError(`this session syncs the checkout ${binding.checkout}. Run /cd ${binding.checkout}, then /delta-share`)
+  if (!neutral && binding.thread && (!sameCheckout || !binding.checkoutReference))
+    await requireCheckoutOrganization(host, binding, root)
 }
 
 async function assertShareSession(host: Host, request: ShareRequest) {
@@ -242,6 +251,10 @@ async function prepareShare(host: Host, request: ShareRequest, emails?: string[]
   const check = () => assertShareSession(host, request)
   await assertShareSession(host, request)
   const runtime = stateFor(session)
+  if (runtime.leavingRemovedWorktree) {
+    await runtime.leavingRemovedWorktree
+    await check()
+  }
   if (runtime.currentTurnId) throw new Error('Wait for the current Claude turn to finish before sharing or reattaching')
   if (runtime.enteringSubthread)
     throw new ShareRefusalError('this session is still moving into its subthread; wait for the band to say it is recording')
@@ -260,6 +273,7 @@ async function prepareShare(host: Host, request: ShareRequest, emails?: string[]
   if (runtime.captureFailure || binding.captureFailure)
     throw new Error(`a stored Claude row could not be saved locally (${runtime.captureFailure ?? binding.captureFailure}); sharing is paused to avoid an incomplete transcript`)
   const place = await sharePlace(host, binding)
+  await checkCheckoutReplacement(host, binding, place)
   // A repository Delta can't identify fails at the attach, after everything else; say so before asking.
   const unidentified = !place.neutral && remoteRefusal(await gitRemotes(host, place.root), '/delta-share')
   if (unidentified) throw new ShareRefusalError(unidentified)
@@ -346,6 +360,7 @@ async function share(
   // share code they agreed to keep out, or leave out code they agreed to share.
   if (neutral !== approved.neutral || !samePath(root, approved.root))
     throw new ShareRefusalError('the Git checkout holding this directory changed while you were choosing; retry /delta-share')
+  await checkCheckoutReplacement(host, binding, { root, neutral })
   // Refused before the snapshot, so a refusal leaves no thread or staged records behind.
   const joined = await joinedBindingAt(host, root)
   if (joined) throw new ShareRefusalError(joinedCheckoutRefusal(root, joined))
@@ -403,20 +418,35 @@ async function share(
   // Only now that the watcher is stopped is its pause true; the restarted watch lifts it once live.
   // A session that records offline does not wait for the watcher and takes no such pause.
   if (!recordsOffline(session, binding)) pauseCheckout(runtime, 'watcher')
+  const replaced = binding.checkout && (neutral || !samePath(binding.checkout, root)) ? binding.checkout : undefined
+  if (replaced) await detachRemovedCheckout(host, binding, check)
   if (neutral) {
     // Nothing to attach: the conversation syncs alone, and `/delta-attach` attaches checkouts to it.
-    await serial(async () => save(host, { ...await load(host, session), neutralDirectory: root }))
+    await serial(async () => save(host, {
+      ...await load(host, session), neutralDirectory: root, checkout: undefined, checkoutReference: undefined,
+      worktreeReturn: undefined, pendingWorktree: undefined,
+    }))
   } else {
     setProgress(host, 'Attaching the checkout…', 'active', [3, 5])
     let reference: string
-    try { reference = await attachWorktree(host, root, thread, binding.checkoutReference, check, session) }
+    // A checkout the thread already knows keeps its reference: the session's own, one added to the thread,
+    // or the one EnterWorktree left.
+    const returnTo = binding.worktreeReturn
+    const added = binding.additionalCheckouts?.find((checkout) => samePath(checkout.directory, root))
+    const known = (replaced ? undefined : binding.checkoutReference) ?? added?.reference ??
+      (returnTo && samePath(returnTo.checkout, root) ? returnTo.checkoutReference : undefined)
+    try { reference = await attachWorktree(host, root, thread, known, check, session) }
     catch (error) { throw managedCheckoutRefusal(error, root) }
     await serial(async () => {
       const current = await load(host, session)
-      if ((current.checkout && !samePath(current.checkout, root)) ||
+      if ((current.checkout && !samePath(current.checkout, replaced ?? root)) ||
           (current.checkoutReference !== undefined && worktreeHistory(current.checkoutReference) !== worktreeHistory(reference)))
         throw new Error('Delta returned a different checkout reference or directory; the existing binding was preserved')
-      await save(host, { ...current, checkout: root, checkoutReference: reference, pendingWorktree: undefined })
+      await save(host, {
+        ...current, checkout: root, checkoutReference: reference, pendingWorktree: undefined,
+        worktreeReturn: replaced ? undefined : current.worktreeReturn,
+        additionalCheckouts: current.additionalCheckouts?.filter((checkout) => !samePath(checkout.directory, root)),
+      })
     })
     try { await mountCheckout(host, { session, checkout: root, checkoutReference: reference }, check) }
     catch (error) { throw managedCheckoutRefusal(error, root) }
@@ -430,7 +460,7 @@ async function share(
       throw error
     }
   }
-  await restoreAdditionalCheckouts(host, binding, check)
+  await restoreAdditionalCheckouts(host, await serial(() => load(host, session)), check)
   await assertShareSession(host, request)
   let outcome: ShareOutcome = { band: audience.kind === 'unchanged' ? 'Reconnected' : 'Synced privately' }
   if (audience.kind === 'unchanged' && !sessionSyncs(binding))

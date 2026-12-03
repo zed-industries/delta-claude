@@ -272,6 +272,8 @@ export type SessionState = {
   restoring?: true
   /** A saved checkout's mount is being restored while prompts proceed and record locally. */
   restoringCheckout?: true
+  /** The session is moving back from a worktree removed without ExitWorktree; later callers wait for it. */
+  leavingRemovedWorktree?: Promise<'retry' | undefined>
   /**
    * The last failure a background checkout restore reported in the transcript, cleared when one
    * succeeds. The watcher retries the restore on each reconnect, and the same failure is said once.
