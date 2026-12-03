@@ -153,6 +153,9 @@ its own opens a menu of these actions.
 | `/delta-org invite <email>…` | Invite people to the selected team |
 | `/delta-org manage` | Open the selected team's members page on the dashboard |
 
+The bundled `delta:threads` skill helps Claude search and read Delta threads and
+trace file lines to the threads that wrote them using the `delta` CLI.
+
 Sharing and joining need an interactive Claude Code terminal or Desktop Code tab.
 In Desktop, `/delta-join` opens a new Code session in the thread's first worktree.
 Desktop doesn't let the plugin add the thread's other worktrees, so the transcript
