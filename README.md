@@ -182,6 +182,23 @@ as `./repo` or `~/code/repo`. Run `/delta-detach` without arguments to list
 added checkouts. Delta refuses a checkout whose `.delta/settings.json` names a
 different team than the thread's, whether it's added with `/delta-attach` or `/add-dir`.
 
+### Thread history
+
+The plugin gives Claude a skill, `delta:threads`, for answering questions from Delta
+threads with the `delta` CLI. Ask in your own words, such as "which thread wrote this
+function, and why?", "find where we decided to poll instead of using webhooks", or
+"summarize" followed by a thread link. Claude then:
+
+- traces lines of a file to the threads that wrote them, with `delta blame`;
+- searches your organization's threads, or the ones on this machine, with
+  `delta thread search`;
+- reads the threads it finds, with `delta thread show`.
+
+Claude can read what your Delta account can: your threads and the ones shared with
+you. These are ordinary shell commands, so Claude Code's permission settings apply
+to them. The skill works in any session once Delta is installed and signed in,
+whether or not the session is syncing.
+
 ## Privacy
 
 Delta stores what a recorded session contains: your conversation, including tool
