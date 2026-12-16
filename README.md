@@ -189,10 +189,9 @@ threads with the `delta` CLI. Ask in your own words, such as "which thread wrote
 function, and why?", "find where we decided to poll instead of using webhooks", or
 "summarize" followed by a thread link. Claude then:
 
-- traces lines of a file to the threads that wrote them, with `delta blame`;
-- searches your organization's threads, or the ones on this machine, with
-  `delta thread search`;
-- reads the threads it finds, with `delta thread show`.
+- finds the discussions behind specific lines or a topic with `delta thread search`;
+- checks who wrote each part with `delta blame` when attribution is available;
+- reads the discussion and follows up on related threads to see what changed.
 
 Claude can read what your Delta account can: your threads and the ones shared with
 you. These are ordinary shell commands, so Claude Code's permission settings apply
