@@ -97,6 +97,27 @@ describe('forked conversations', () => {
     expect(forkedMessages(rows, new Set(['a', 'b'])).map(({ uuid }) => uuid)).toEqual(['d', 'e'])
   })
 
+  test('SDK forks use the immediate parent ids for copied history', () => {
+    const rows = [
+      { ...user('copy-a', 'Fix the parser'), forkedFrom: { sessionId: 'parent', messageUuid: 'a' } },
+      { ...assistant('copy-b', [text('Fixed')]), forkedFrom: { sessionId: 'parent', messageUuid: 'b' } },
+      { ...user('new', 'Now the lexer'), forkedFrom: { sessionId: 'grandparent', messageUuid: 'a' } },
+      assistant('own', [text('On it')]),
+    ]
+    const parentRows = new Set(['a', 'b'])
+    expect(forkPoints(rows, parentRows, [{ throughRow: 'b', lastRecord: 'snapshot:1:message:0' }], 'parent'))
+      .toEqual(['snapshot:1:message:0', 'b:message:0', 'a:message:0'])
+  })
+
+  test('SDK copied messages are not recorded again, but other ancestors do not hide new messages', () => {
+    const rows = [
+      { ...user('copy-a', 'Fix the parser'), forkedFrom: { sessionId: 'parent', messageUuid: 'a' } },
+      { ...user('new', 'Now the lexer'), forkedFrom: { sessionId: 'grandparent', messageUuid: 'a' } },
+      assistant('own', [text('On it')]),
+    ]
+    expect(forkedMessages(rows, new Set(['a', 'b']), 'parent').map(({ uuid }) => uuid)).toEqual(['new', 'own'])
+  })
+
   test("a fork starts without its parent's worktrees when it has its own checkout or its parent shared outside Git", () => {
     expect(forksWithoutWorktrees({ checkout: '/repo' }, undefined)).toBe(false)
     expect(forksWithoutWorktrees({ checkout: '/repo' }, '/repo/.claude/worktrees/fork')).toBe(true)

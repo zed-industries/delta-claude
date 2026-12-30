@@ -69,20 +69,22 @@ export function forkOriginOf(rows: readonly unknown[], session: string): ForkOri
 /**
  * The ids a fork point can be named by, latest first: for each message row the fork shares with its
  * parent, the id of the last record recording made of it, and where a batch the parent exported ended,
- * that batch's last record. A fork keeps the ids of the rows it copies.
+ * that batch's last record. SDK forks name copied rows with the immediate parent's ids in `forkedFrom`.
  */
 export function forkPoints(
-  rows: readonly unknown[], parentRows: ReadonlySet<string>, exports: readonly ExportEnd[] = [],
+  rows: readonly unknown[], parentRows: ReadonlySet<string>, exports: readonly ExportEnd[] = [], parentSession?: string,
 ): string[] {
   const points: string[] = []
   for (const row of rows) {
-    if (!isJsonObject(row) || typeof row.uuid !== 'string' || !parentRows.has(row.uuid)) continue
+    if (!isJsonObject(row) || typeof row.uuid !== 'string') continue
+    const parentId = parentRowId(row, parentSession)
+    if (!parentRows.has(parentId)) continue
     const entry = messageRow(row)
-    const last = entry && messageUpdates(entry.message, entry.uuid).at(-1)
+    const last = entry && messageUpdates(entry.message, parentId).at(-1)
     const id = last?.messageId ?? last?.toolCallId
     if (typeof id === 'string') points.push(id)
     // An exported batch ends after every row it covered, so its last record is the later fork point.
-    for (const end of exports) if (end.throughRow === row.uuid) points.push(end.lastRecord)
+    for (const end of exports) if (end.throughRow === parentId) points.push(end.lastRecord)
   }
   return [...new Set(points.reverse())]
 }
@@ -117,14 +119,20 @@ export function exportForkPoints(parentRows: readonly unknown[], exports: readon
  * The messages the fork added after the history it shares with its parent, each with its row's id, by
  * which live recording names its records too.
  */
-export function forkedMessages(rows: readonly unknown[], parentRows: ReadonlySet<string>): MessageRow[] {
+export function forkedMessages(rows: readonly unknown[], parentRows: ReadonlySet<string>, parentSession?: string): MessageRow[] {
   return rows.flatMap((row) => {
     const entry = messageRow(row)
-    if (!entry || parentRows.has(entry.uuid)) return []
+    if (!entry || !isJsonObject(row) || parentRows.has(parentRowId(row, parentSession))) return []
     // Framing a person never wrote, such as a command's echo, is left out as a share's export leaves it.
     const [kept] = snapshotMessages([entry.message])
     return kept ? [{ uuid: entry.uuid, message: kept }] : []
   })
+}
+
+function parentRowId(row: Record<string, unknown>, parentSession?: string): string {
+  const source = row.forkedFrom
+  return parentSession && isJsonObject(source) && source.sessionId === parentSession && typeof source.messageUuid === 'string'
+    ? source.messageUuid : row.uuid as string
 }
 
 /** A transcript row holding a message of the conversation, and the row's id. */
@@ -162,7 +170,7 @@ export async function adoptFork(host: Host, session: string, isCurrent: () => bo
   const parentRows = new Set(parentTranscript.flatMap((row) =>
     isJsonObject(row) && typeof row.uuid === 'string' ? [row.uuid] : []))
   const points = forkPoints(rows, parentRows,
-    parent.exports?.length ? exportForkPoints(parentTranscript, parent.exports) : [])
+    parent.exports?.length ? exportForkPoints(parentTranscript, parent.exports) : [], origin.parent)
   let created: Awaited<ReturnType<typeof threadCreate>> | undefined
   for (const after of points.slice(0, MAX_FORK_POINTS)) {
     if (!isCurrent()) return
@@ -201,7 +209,7 @@ export async function adoptFork(host: Host, session: string, isCurrent: () => bo
       ...parent.visibility ? { visibility: parent.visibility } : {},
     }
     // What the fork said before it recorded, read last so a row stored after this records live.
-    for (const { uuid, message } of forkedMessages(await readRows(host, transcript), parentRows)) {
+    for (const { uuid, message } of forkedMessages(await readRows(host, transcript), parentRows, origin.parent)) {
       for (const update of messageUpdates(message, uuid, undefined, { root: boundDirectory(forked) }))
         forked = await stageRecord(host, forked, { update })
     }
